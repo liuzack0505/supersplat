@@ -9,6 +9,7 @@ import { registerEditorEvents } from './editor';
 import { Events } from './events';
 import { initFileHandler } from './file-handler';
 import { registerIframeApi } from './iframe-api';
+import { registerNovelViewGroupEvents } from './novel-view-groups';
 import { registerPreferences } from './preferences';
 import { registerPublishEvents } from './publish';
 import { registerRenderEvents } from './render';
@@ -112,6 +113,7 @@ const main = async () => {
     // register events that only need the events object (before UI is created)
     registerTimelineEvents(events);
     registerCameraPosesEvents(events);
+    registerNovelViewGroupEvents(events);
     registerTrackManagerEvents(events);
     registerTransformHandlerEvents(events);
     registerPublishEvents(events);

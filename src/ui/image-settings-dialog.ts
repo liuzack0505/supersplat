@@ -14,7 +14,7 @@ const createSvg = (svgString: string, args = {}) => {
 };
 
 class ImageSettingsDialog extends Container {
-    show: (options?: { novelViews?: boolean }) => Promise<ImageSettings | null>;
+    show: (options?: { novelViews?: boolean, camerasOnly?: boolean }) => Promise<ImageSettings | null>;
     hide: () => void;
     destroy: () => void;
 
@@ -171,18 +171,46 @@ class ImageSettingsDialog extends Container {
         showDebugRow.append(showDebugLabel);
         showDebugRow.append(showDebugBoolean);
 
-        // coordinate conversion (novel-view batch export only)
+        // opencv camera axes, as gsplat uses (novel-view batch export only)
 
         const convertCoordinatesLabel = new Label({ class: 'label' });
         i18n.bindText(convertCoordinatesLabel, 'novel-view.convert-coordinates');
-        const convertCoordinatesBoolean = new BooleanInput({ class: 'boolean', value: false });
+        const convertCoordinatesBoolean = new BooleanInput({ class: 'boolean', value: true });
         const convertCoordinatesRow = new Container({ class: 'row', hidden: true });
         convertCoordinatesRow.append(convertCoordinatesLabel);
         convertCoordinatesRow.append(convertCoordinatesBoolean);
 
+        // express exported cameras in the model's own coordinates rather than
+        // the editor's world (novel-view batch export only)
+
+        const modelCoordinatesLabel = new Label({ class: 'label' });
+        i18n.bindText(modelCoordinatesLabel, 'novel-view.model-coordinates');
+        const modelCoordinatesBoolean = new BooleanInput({ class: 'boolean', value: true });
+        const modelCoordinatesRow = new Container({ class: 'row', hidden: true });
+        modelCoordinatesRow.append(modelCoordinatesLabel);
+        modelCoordinatesRow.append(modelCoordinatesBoolean);
+
+        // output: rendered images with cameras.json, or cameras.json only
+        // (novel-view batch export only)
+
+        const outputLabel = new Label({ class: 'label' });
+        i18n.bindText(outputLabel, 'novel-view.output');
+        const outputSelect = new SelectInput({
+            class: 'select',
+            defaultValue: 'images'
+        });
+        i18n.bindOptions(outputSelect, () => [
+            { v: 'images', t: i18n.t('novel-view.output.images') },
+            { v: 'cameras', t: i18n.t('novel-view.output.cameras') }
+        ]);
+        const outputRow = new Container({ class: 'row', hidden: true });
+        outputRow.append(outputLabel);
+        outputRow.append(outputSelect);
+
         // content
 
         const content = new Container({ id: 'content' });
+        content.append(outputRow);
         content.append(projectionRow);
         content.append(presetRow);
         content.append(resolutionRow);
@@ -191,6 +219,7 @@ class ImageSettingsDialog extends Container {
         content.append(transparentBgRow);
         content.append(showDebugRow);
         content.append(levelHorizonRow);
+        content.append(modelCoordinatesRow);
         content.append(convertCoordinatesRow);
 
         // footer
@@ -217,6 +246,23 @@ class ImageSettingsDialog extends Container {
         this.append(dialog);
 
         let targetSize: { width: number, height: number };
+        let novelViews = false;
+        // camera-only export with no output choice (novel-view export all)
+        let forceCamerasOnly = false;
+
+        const isCamerasOnly = () => novelViews && (forceCamerasOnly || outputSelect.value === 'cameras');
+
+        // hide options that don't apply to the current projection, format and
+        // output. Camera-only export only uses the resolution
+        const syncRows = () => {
+            const camerasOnly = isCamerasOnly();
+            const isJpeg = formatSelect.value === 'jpeg';
+            outputRow.hidden = !novelViews || forceCamerasOnly;
+            formatRow.hidden = camerasOnly;
+            transparentBgRow.hidden = camerasOnly || isJpeg;
+            qualityRow.hidden = camerasOnly || !isJpeg;
+            showDebugRow.hidden = camerasOnly || projectionSelect.value === 'equirect';
+        };
 
         // Handle custom resolution activation
 
@@ -269,19 +315,17 @@ class ImageSettingsDialog extends Container {
             presetSelect.value = is360 ? '360-4k' : 'viewport';
             resolutionRow.enabled = presetSelect.value === 'custom';
             updateResolution();
-            showDebugRow.hidden = is360;
             levelHorizonRow.hidden = !is360;
+            syncRows();
         };
 
         projectionSelect.on('change', syncProjection);
 
         // jpeg has no alpha channel: hide the transparent background toggle
         // and show the quality slider instead
-        formatSelect.on('change', () => {
-            const isJpeg = formatSelect.value === 'jpeg';
-            transparentBgRow.hidden = isJpeg;
-            qualityRow.hidden = !isJpeg;
-        });
+        formatSelect.on('change', syncRows);
+
+        outputSelect.on('change', syncRows);
 
         // handle key bindings for enter and escape
 
@@ -309,14 +353,17 @@ class ImageSettingsDialog extends Container {
         this.show = (options = {}) => {
             targetSize = events.invoke('targetSize');
 
-            const novelViews = !!options.novelViews;
+            novelViews = !!options.novelViews;
+            forceCamerasOnly = novelViews && !!options.camerasOnly;
             projectionRow.hidden = novelViews;
             convertCoordinatesRow.hidden = !novelViews;
+            modelCoordinatesRow.hidden = !novelViews;
             if (novelViews) {
                 projectionSelect.value = 'standard';
                 levelHorizonRow.hidden = true;
-                convertCoordinatesBoolean.value = false;
+                convertCoordinatesBoolean.value = true;
             }
+            syncRows();
 
             reset();
 
@@ -343,7 +390,9 @@ class ImageSettingsDialog extends Container {
                         quality: format === 'jpeg' ? qualitySlider.value / 100 : undefined,
                         projection: (is360 ? 'equirect' : 'standard') as 'standard' | 'equirect',
                         levelHorizon: is360 && levelHorizonBoolean.value,
-                        convertCoordinates: novelViews && convertCoordinatesBoolean.value
+                        convertCoordinates: novelViews && convertCoordinatesBoolean.value,
+                        camerasOnly: isCamerasOnly(),
+                        modelCoordinates: novelViews && modelCoordinatesBoolean.value
                     };
 
                     resolve(imageSettings);

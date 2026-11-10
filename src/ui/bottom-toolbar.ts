@@ -131,30 +131,15 @@ class BottomToolbar extends Container {
         const novelViewMenu = new MenuPanel([
             {
                 text: () => i18n.t('novel-view.line'),
-                onSelect: () => {
-                    events.fire('novelView.setType', 'line');
-                    events.fire('tool.novelView');
-                }
+                onSelect: () => events.fire('novelView.create', 'line')
             },
             {
                 text: () => i18n.t('novel-view.oval'),
-                onSelect: () => {
-                    events.fire('novelView.setType', 'oval');
-                    events.fire('tool.novelView');
-                }
+                onSelect: () => events.fire('novelView.create', 'oval')
             },
             {
                 text: () => i18n.t('novel-view.grid'),
-                onSelect: () => {
-                    events.fire('novelView.setType', 'grid');
-                    events.fire('tool.novelView');
-                }
-            },
-            {
-                text: () => i18n.t('novel-view.import-cameras'),
-                onSelect: () => {
-                    events.fire('novelView.importCameras');
-                }
+                onSelect: () => events.fire('novelView.create', 'grid')
             }
         ]);
 

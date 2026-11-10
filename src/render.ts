@@ -1,11 +1,11 @@
-import { MemoryFileSystem, WebPCodec, ZipFileSystem, type FileSystem as TransformFileSystem } from '@playcanvas/splat-transform';
+import { MemoryFileSystem, WebPCodec, ZipFileSystem } from '@playcanvas/splat-transform';
 import { BufferTarget, EncodedPacket, EncodedVideoPacketSource, MkvOutputFormat, MovOutputFormat, Mp4OutputFormat, Output, StreamTarget, WebMOutputFormat } from 'mediabunny';
 import { Color, Mat4, path, Quat, Vec3 } from 'playcanvas';
 
 import { ElementType } from './element';
 import { EquirectRenderer } from './equirect-renderer';
 import { Events } from './events';
-import type { NovelViewPanelState, NovelViewPose } from './novel-view';
+import type { NovelViewPose } from './novel-view';
 import { encodePng } from './png-writer';
 import { Scene } from './scene';
 import { injectSphericalMetadata } from './spherical-metadata';
@@ -14,9 +14,26 @@ import { i18n } from './ui/localization';
 import { buildVideoEncoderConfig, getVideoCodecType, VideoSettings } from './video-config';
 
 const nullClr = new Color(0, 0, 0, 0);
+
+// a novel-view group to render or export
+type NovelViewJob = {
+    name: string;
+    poses: NovelViewPose[];
+};
+
+// one camera of a transforms.json export
+type NovelViewFrame = {
+    w: number;
+    h: number;
+    fl: number;                 // focal length in pixels (square pixels)
+    transform: number[][];      // camera-to-world, 4x4 rows
+    file_path?: string;         // rendered image, when there is one
+};
+
 const novelViewPoseTransform = new Mat4();
 const novelViewPoseRotation = new Quat();
 const novelViewPoseForward = new Vec3();
+const novelViewModelCamera = new Mat4();
 
 // Lookup maps for video output format and codec configuration
 const FORMAT_CONFIG: Record<string, { create: (streaming: boolean) => Mp4OutputFormat | MovOutputFormat | MkvOutputFormat | WebMOutputFormat; extension: string }> = {
@@ -39,6 +56,8 @@ type ImageSettings = {
     projection?: 'standard' | 'equirect';
     levelHorizon?: boolean;
     convertCoordinates?: boolean;
+    camerasOnly?: boolean;      // novel views: export cameras.json without rendering
+    modelCoordinates?: boolean; // novel views: express cameras in the model's frame
 };
 
 const removeExtension = (filename: string) => {
@@ -403,178 +422,226 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
         }
     });
 
-    events.function('render.novelViews', async (poses: NovelViewPose[], imageSettings: ImageSettings, panelState?: NovelViewPanelState | null) => {
+    // place the camera at a novel-view pose
+    const applyNovelViewPose = (pose: NovelViewPose) => {
+        novelViewPoseForward.sub2(pose.target, pose.position).normalize();
+        scene.camera.fitClippingPlanes(pose.position, novelViewPoseForward);
+        novelViewPoseTransform.setLookAt(pose.position, pose.target, pose.up);
+        novelViewPoseRotation.setFromMat4(novelViewPoseTransform);
+        scene.camera.setPoseOverride({
+            position: pose.position,
+            rotation: novelViewPoseRotation,
+            fov: pose.fov,
+            near: scene.camera.near,
+            far: scene.camera.far
+        });
+    };
+
+    // world-to-model transform of the splat that model-coordinate cameras are
+    // expressed in: the selected splat, else the first visible one. This
+    // undoes the 180 degree flip applied at load as well as any user edits, so
+    // cameras land in the frame of the original splat data
+    const novelViewModelTransform = () => {
+        const splats = scene.getElementsByType(ElementType.splat) as Splat[];
+        const splat = (events.invoke('selection') as Splat) ?? splats.find(s => s.visible) ?? splats[0];
+        if (!splat) {
+            throw new Error(i18n.t('novel-view.no-model'));
+        }
+
+        // a non-uniform scale would shear the camera axes
+        const world = splat.entity.getWorldTransform();
+        const { x, y, z } = world.getScale(new Vec3());
+        const tolerance = 1e-4 * Math.max(x, y, z);
+        if (Math.abs(x - y) > tolerance || Math.abs(x - z) > tolerance) {
+            throw new Error(i18n.t('novel-view.non-uniform-scale', { name: splat.name }));
+        }
+
+        return world.clone().invert();
+    };
+
+    // the current camera as a transforms.json frame for a width x height image:
+    // pinhole focal length in pixels and the camera-to-world transform as 4x4
+    // rows. Camera axes follow the opengl convention used by transforms.json
+    // (x right, y up, looking down -z) unless opencvAxes is set (y down,
+    // looking down +z). With toModel the transform is in that model's frame
+    const novelViewFrame = (fov: number, width: number, height: number, opencvAxes: boolean, toModel: Mat4 | null): NovelViewFrame => {
+        const world = toModel ?
+            novelViewModelCamera.mul2(toModel, scene.camera.mainCamera.getWorldTransform()).data :
+            scene.camera.mainCamera.getWorldTransform().data;
+
+        // a uniform model scale also scales the rotation axes; normalize them
+        const sx = Math.hypot(world[0], world[1], world[2]);
+        const sy = Math.hypot(world[4], world[5], world[6]) * (opencvAxes ? -1 : 1);
+        const sz = Math.hypot(world[8], world[9], world[10]) * (opencvAxes ? -1 : 1);
+
+        // matches the horizontalFov the offscreen targets set for this size,
+        // which camera-only export never creates
+        const focal = 0.5 * (width > height ? width : height) / Math.tan(0.5 * fov * Math.PI / 180);
+
+        return {
+            w: width,
+            h: height,
+            fl: focal,
+            transform: [
+                [world[0] / sx, world[4] / sy, world[8] / sz, world[12]],
+                [world[1] / sx, world[5] / sy, world[9] / sz, world[13]],
+                [world[2] / sx, world[6] / sy, world[10] / sz, world[14]],
+                [0, 0, 0, 1]
+            ]
+        };
+    };
+
+    // encode frames as a transforms.json: intrinsics shared at the top level,
+    // repeated on a frame only where they differ from it
+    const encodeTransformsJson = (frames: NovelViewFrame[]) => {
+        const intrinsics = (frame: NovelViewFrame) => ({
+            w: frame.w,
+            h: frame.h,
+            fl_x: frame.fl,
+            fl_y: frame.fl,
+            cx: frame.w * 0.5,
+            cy: frame.h * 0.5
+        });
+        const shared = intrinsics(frames[0]);
+
+        const json = {
+            camera_model: 'OPENCV',
+            ...shared,
+            frames: frames.map((frame) => {
+                const own = intrinsics(frame);
+                const differs = (Object.keys(own) as (keyof typeof own)[]).some(key => own[key] !== shared[key]);
+                return {
+                    ...(frame.file_path ? { file_path: frame.file_path } : {}),
+                    ...(differs ? own : {}),
+                    transform_matrix: frame.transform
+                };
+            })
+        };
+
+        return new TextEncoder().encode(`${JSON.stringify(json, null, 2)}\n`);
+    };
+
+    // render a novel-view group to images plus cameras.json, or with
+    // camerasOnly set, export just its cameras.json without rendering
+    events.function('render.novelViews', async (job: NovelViewJob, imageSettings: ImageSettings) => {
+        const { name, poses } = job;
         if (poses.length === 0 || poses.length > 10000) {
             return false;
         }
+
+        const {
+            width, height, transparentBg, showDebug, format, quality, convertCoordinates, camerasOnly, modelCoordinates
+        } = imageSettings;
 
         let cancelled = false;
         const cancelHandler = events.on('progressCancel', () => {
             cancelled = true;
         });
-        events.fire('progressStart', i18n.t('novel-view.rendering'), true);
+        events.fire('progressStart', i18n.t(camerasOnly ? 'novel-view.exporting-cameras' : 'novel-view.rendering'), true);
 
-        const {
-            width, height, transparentBg, showDebug, format, quality, convertCoordinates
-        } = imageSettings;
         const extension = format === 'jpeg' ? 'jpg' : format;
+        const groupName = sanitizeFilename(name);
+        const camerasFilename = `${baseFilename()}-${groupName}-cameras.json`;
         const originalPose = events.invoke('camera.getPose');
-        const cameras: any[] = [];
-        let outputFs: TransformFileSystem;
+        const frames: NovelViewFrame[] = [];
+        let writeFile: (filename: string, data: Uint8Array<ArrayBuffer>) => Promise<void>;
         let zipFs: ZipFileSystem | null = null;
         let zipMemory: MemoryFileSystem | null = null;
+        let camerasFile: FileSystemWritableFileStream | null = null;
         let offscreen = false;
 
         try {
+            const toModel = modelCoordinates ? novelViewModelTransform() : null;
             const showDirectoryPicker = (window as any).showDirectoryPicker;
-            if (showDirectoryPicker) {
+            if (camerasOnly) {
+                // without a save picker, cameras.json is downloaded at the end
+                if (window.showSaveFilePicker) {
+                    const handle = await window.showSaveFilePicker({
+                        id: 'SuperSplatNovelViewCameras',
+                        types: [{
+                            description: 'JSON',
+                            accept: { 'application/json': ['.json'] }
+                        }],
+                        suggestedName: camerasFilename
+                    });
+                    camerasFile = await handle.createWritable();
+                }
+            } else if (showDirectoryPicker) {
+                // each group renders into its own novel-views/<group> folder
                 const parent = await showDirectoryPicker({ id: 'SuperSplatNovelViewExport', mode: 'readwrite' });
-                const directory = await parent.getDirectoryHandle('novel-views', { create: true });
+                const root = await parent.getDirectoryHandle('novel-views', { create: true });
+                const directory = await root.getDirectoryHandle(groupName, { create: true });
                 const firstEntry = await directory.values().next();
                 if (!firstEntry.done) {
-                    throw new Error(i18n.t('novel-view.output-not-empty'));
+                    throw new Error(i18n.t('novel-view.output-not-empty', { folder: `novel-views/${groupName}` }));
                 }
-                outputFs = {
-                    mkdir: async () => {},
-                    createWriter: (filename: string) => {
-                        let bytesWritten = 0;
-                        let stream: FileSystemWritableFileStream;
-                        const ready = directory.getFileHandle(filename, { create: true })
-                        .then((handle: FileSystemFileHandle) => handle.createWritable())
-                        .then((value: FileSystemWritableFileStream) => {
-                            stream = value;
-                        });
-                        return {
-                            get bytesWritten() {
-                                return bytesWritten;
-                            },
-                            async write(data: Uint8Array) {
-                                await ready;
-                                bytesWritten += data.byteLength;
-                                await stream.write(data as unknown as ArrayBuffer);
-                            },
-                            async close() {
-                                await ready;
-                                await stream.close();
-                            },
-                            async abort() {
-                                await ready;
-                                await stream.abort();
-                            }
-                        };
-                    }
+                writeFile = async (filename, data) => {
+                    const handle = await directory.getFileHandle(filename, { create: true });
+                    const stream = await handle.createWritable();
+                    await stream.write(data);
+                    await stream.close();
                 };
             } else {
                 zipMemory = new MemoryFileSystem();
                 const zipWriter = await zipMemory.createWriter('novel-views.zip');
                 zipFs = new ZipFileSystem(zipWriter);
-                outputFs = zipFs;
+                writeFile = async (filename, data) => {
+                    const writer = await zipFs.createWriter(filename);
+                    await writer.write(data);
+                    await writer.close();
+                };
             }
 
-            scene.camera.startOffscreenMode(width, height);
-            offscreen = true;
-            scene.camera.renderOverlays = showDebug;
-            scene.gizmoLayer.enabled = false;
-            scene.camera.clearPass.setClearColor(transparentBg ? nullClr : events.invoke('bgClr'));
-            scene.lockedRenderMode = true;
+            if (!camerasOnly) {
+                scene.camera.startOffscreenMode(width, height);
+                offscreen = true;
+                scene.camera.renderOverlays = showDebug;
+                scene.gizmoLayer.enabled = false;
+                scene.camera.clearPass.setClearColor(transparentBg ? nullClr : events.invoke('bgClr'));
+                scene.lockedRenderMode = true;
+            }
 
-            const data = new Uint8Array(width * height * 4);
+            const data = camerasOnly ? null : new Uint8Array(width * height * 4);
             // cancelled is changed asynchronously by the progress callback
             // eslint-disable-next-line no-unmodified-loop-condition
             for (let i = 0; i < poses.length && !cancelled; i++) {
                 const pose = poses[i];
-                if (pose.up) {
-                    novelViewPoseForward.sub2(pose.target, pose.position).normalize();
-                    scene.camera.fitClippingPlanes(pose.position, novelViewPoseForward);
-                    novelViewPoseTransform.setLookAt(pose.position, pose.target, pose.up);
-                    novelViewPoseRotation.setFromMat4(novelViewPoseTransform);
-                    scene.camera.setPoseOverride({
-                        position: pose.position,
-                        rotation: novelViewPoseRotation,
-                        fov: pose.fov,
-                        near: scene.camera.near,
-                        far: scene.camera.far
-                    });
-                } else {
-                    scene.camera.setPoseOverride(null);
-                    events.fire('camera.setPose', pose, 0);
-                    scene.camera.onUpdate(0);
-                }
-                scene.lockedRender = true;
-                await postRender();
-
-                const { mainTarget, workTarget } = scene.camera;
-                scene.dataProcessor.copyRt(mainTarget, workTarget);
-                await workTarget.colorBuffer.read(0, 0, width, height, { renderTarget: workTarget, data, immediate: true });
-
-                let bytes: Uint8Array<ArrayBuffer>;
-                if (format === 'png') {
-                    bytes = await encodePng(data, width, height);
-                } else if (format === 'jpeg') {
-                    for (let p = 3; p < data.length; p += 4) data[p] = 255;
-                    const canvas = new OffscreenCanvas(width, height);
-                    const context = canvas.getContext('2d');
-                    if (!context) throw new Error('failed to create 2d context');
-                    context.putImageData(new ImageData(new Uint8ClampedArray(data), width, height), 0, 0);
-                    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: quality ?? 0.9 });
-                    bytes = new Uint8Array(await blob.arrayBuffer());
-                } else {
-                    if (!webpCodec) webpCodec = await WebPCodec.create();
-                    bytes = webpCodec.encodeLosslessRGBA(data, width, height);
-                }
+                applyNovelViewPose(pose);
 
                 const imgName = `${i.toString().padStart(5, '0')}.${extension}`;
-                const writer = await outputFs.createWriter(imgName);
-                await writer.write(bytes);
-                await writer.close();
 
-                const world = scene.camera.mainCamera.getWorldTransform().data;
-                const position = [world[12], world[13], world[14]];
-                const c2w = [
-                    [world[0], world[4], world[8]],
-                    [world[1], world[5], world[9]],
-                    [world[2], world[6], world[10]]
-                ];
-                const focal = 0.5 * (scene.camera.camera.horizontalFov ? width : height) /
-                    Math.tan(0.5 * pose.fov * Math.PI / 180);
-                const K = [[focal, 0, width * 0.5], [0, focal, height * 0.5], [0, 0, 1]];
-                const novelView = panelState ? {
-                    version: 1,
-                    settings: panelState
-                } : undefined;
+                if (!camerasOnly) {
+                    scene.lockedRender = true;
+                    await postRender();
 
-                if (convertCoordinates) {
-                    // R = diag(1,-1,-1) * transpose(camera-to-world rotation)
-                    const R = [
-                        [c2w[0][0], c2w[1][0], c2w[2][0]],
-                        [-c2w[0][1], -c2w[1][1], -c2w[2][1]],
-                        [-c2w[0][2], -c2w[1][2], -c2w[2][2]]
-                    ];
-                    const t = R.map(row => -(row[0] * position[0] + row[1] * position[1] + row[2] * position[2]));
-                    cameras.push({
-                        id: i,
-                        img_name: imgName,
-                        width,
-                        height,
-                        coordinate_system: 'opencv',
-                        novel_view: novelView,
-                        K,
-                        R,
-                        t
-                    });
-                } else {
-                    cameras.push({
-                        id: i,
-                        img_name: imgName,
-                        width,
-                        height,
-                        coordinate_system: 'playcanvas',
-                        novel_view: novelView,
-                        K,
-                        position,
-                        rotation: c2w
-                    });
+                    const { mainTarget, workTarget } = scene.camera;
+                    scene.dataProcessor.copyRt(mainTarget, workTarget);
+                    await workTarget.colorBuffer.read(0, 0, width, height, { renderTarget: workTarget, data, immediate: true });
+
+                    let bytes: Uint8Array<ArrayBuffer>;
+                    if (format === 'png') {
+                        bytes = await encodePng(data, width, height);
+                    } else if (format === 'jpeg') {
+                        for (let p = 3; p < data.length; p += 4) data[p] = 255;
+                        const canvas = new OffscreenCanvas(width, height);
+                        const context = canvas.getContext('2d');
+                        if (!context) throw new Error('failed to create 2d context');
+                        context.putImageData(new ImageData(new Uint8ClampedArray(data), width, height), 0, 0);
+                        const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: quality ?? 0.9 });
+                        bytes = new Uint8Array(await blob.arrayBuffer());
+                    } else {
+                        if (!webpCodec) webpCodec = await WebPCodec.create();
+                        bytes = webpCodec.encodeLosslessRGBA(data, width, height);
+                    }
+
+                    await writeFile(imgName, bytes);
                 }
+
+                frames.push({
+                    ...novelViewFrame(pose.fov, width, height, !!convertCoordinates, toModel),
+                    // only rendered frames have an image to point at
+                    ...(camerasOnly ? {} : { file_path: imgName })
+                });
 
                 events.fire('progressUpdate', {
                     text: i18n.t('novel-view.rendering-view', { current: i + 1, total: poses.length }),
@@ -583,9 +650,16 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
             }
 
             if (!cancelled) {
-                const jsonWriter = await outputFs.createWriter('cameras.json');
-                await jsonWriter.write(new TextEncoder().encode(`${JSON.stringify(cameras, null, 2)}\n`));
-                await jsonWriter.close();
+                const json = encodeTransformsJson(frames);
+                if (camerasFile) {
+                    await camerasFile.write(json);
+                    await camerasFile.close();
+                    camerasFile = null;
+                } else if (camerasOnly) {
+                    downloadFile(json, camerasFilename, 'application/json');
+                } else {
+                    await writeFile('cameras.json', json);
+                }
             }
 
             if (zipFs) {
@@ -593,7 +667,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                 if (!cancelled) {
                     const zipData = zipMemory.results.get('novel-views.zip');
                     if (!zipData) throw new Error('failed to create novel-view archive');
-                    downloadFile(new Uint8Array(zipData), `${baseFilename()}-novel-views.zip`, 'application/zip');
+                    downloadFile(new Uint8Array(zipData), `${baseFilename()}-novel-views-${groupName}.zip`, 'application/zip');
                 }
             }
             return !cancelled;
@@ -608,15 +682,83 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
             return false;
         } finally {
             cancelHandler.off();
-            if (offscreen) scene.camera.endOffscreenMode();
+            // discard a partially written cameras.json
+            await camerasFile?.abort().catch((): void => undefined);
+            if (offscreen) {
+                scene.camera.endOffscreenMode();
+                scene.camera.renderOverlays = true;
+                scene.gizmoLayer.enabled = true;
+                scene.camera.clearPass.setClearColor(nullClr);
+                scene.lockedRenderMode = false;
+            }
             scene.camera.setPoseOverride(null);
-            scene.camera.renderOverlays = true;
-            scene.gizmoLayer.enabled = true;
-            scene.camera.clearPass.setClearColor(nullClr);
-            scene.lockedRenderMode = false;
             if (originalPose) events.fire('camera.setPose', originalPose, 0);
             scene.forceRender = true;
             events.fire('progressEnd');
+        }
+    });
+
+    // export the cameras of several novel-view groups to a single
+    // transforms.json: intrinsics and camera-to-world transforms only
+    events.function('render.novelViewCameras', async (jobs: NovelViewJob[], imageSettings: ImageSettings) => {
+        if (jobs.length === 0 || jobs.some(job => job.poses.length === 0 || job.poses.length > 10000)) {
+            return false;
+        }
+
+        const { width, height, convertCoordinates, modelCoordinates } = imageSettings;
+        const filename = `${baseFilename()}-novel-view-cameras.json`;
+        const originalPose = events.invoke('camera.getPose');
+        let file: FileSystemWritableFileStream | null = null;
+
+        try {
+            const toModel = modelCoordinates ? novelViewModelTransform() : null;
+
+            // without a save picker, the json is downloaded instead
+            if (window.showSaveFilePicker) {
+                const handle = await window.showSaveFilePicker({
+                    id: 'SuperSplatNovelViewCameras',
+                    types: [{
+                        description: 'JSON',
+                        accept: { 'application/json': ['.json'] }
+                    }],
+                    suggestedName: filename
+                });
+                file = await handle.createWritable();
+            }
+
+            // frames are written group by group, in scene manager order
+            const frames: NovelViewFrame[] = [];
+            for (const { poses } of jobs) {
+                for (const pose of poses) {
+                    applyNovelViewPose(pose);
+                    frames.push(novelViewFrame(pose.fov, width, height, !!convertCoordinates, toModel));
+                }
+            }
+
+            const json = encodeTransformsJson(frames);
+            if (file) {
+                await file.write(json);
+                await file.close();
+                file = null;
+            } else {
+                downloadFile(json, filename, 'application/json');
+            }
+            return true;
+        } catch (error) {
+            if (!(error instanceof DOMException && error.name === 'AbortError')) {
+                await events.invoke('showPopup', {
+                    type: 'error',
+                    header: i18n.t('panel.render.failed'),
+                    message: `'${(error as any).message ?? error}'`
+                });
+            }
+            return false;
+        } finally {
+            // discard a partially written file
+            await file?.abort().catch((): void => undefined);
+            scene.camera.setPoseOverride(null);
+            if (originalPose) events.fire('camera.setPose', originalPose, 0);
+            scene.forceRender = true;
         }
     });
 

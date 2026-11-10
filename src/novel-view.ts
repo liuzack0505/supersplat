@@ -1,13 +1,13 @@
 import { Vec3 } from 'playcanvas';
 
-type NovelViewType = 'line' | 'oval' | 'grid' | 'import';
+type NovelViewType = 'line' | 'oval' | 'grid';
 type GridOrder = 'row-first' | 'column-first';
 
 type NovelViewPose = {
     position: Vec3;
     target: Vec3;
     fov: number;
-    up?: Vec3;
+    up: Vec3;
 };
 
 type NovelViewSettings = {
@@ -38,13 +38,6 @@ type NovelViewSettings = {
 type NovelViewPanelState = NovelViewSettings & {
     lockAspect: boolean;
 };
-
-type ImportedNovelViews = {
-    poses: NovelViewPose[];
-    settings: NovelViewPanelState | null;
-};
-
-type Mat3Rows = [[number, number, number], [number, number, number], [number, number, number]];
 
 const rotateAroundAxis = (vector: Vec3, axis: Vec3, angle: number) => {
     const radians = angle * Math.PI / 180;
@@ -109,7 +102,7 @@ const generateNovelViews = (settings: NovelViewSettings): NovelViewPose[] => {
                 settings.centerZ + settings.offsetZ + settings.radiusZ * Math.sin(theta)
             ));
         }
-    } else if (settings.type === 'grid') {
+    } else {
         const columns = Math.max(1, Math.round(settings.columns));
         const rows = Math.max(1, Math.round(settings.rows));
         const addPosition = (row: number, column: number) => {
@@ -133,8 +126,6 @@ const generateNovelViews = (settings: NovelViewSettings): NovelViewPose[] => {
                 }
             }
         }
-    } else {
-        return [];
     }
 
     return positions.map((position) => {
@@ -148,65 +139,19 @@ const generateNovelViews = (settings: NovelViewSettings): NovelViewPose[] => {
     });
 };
 
-const finiteNumber = (value: unknown) => {
-    return typeof value === 'number' && Number.isFinite(value) ? value : null;
-};
-
 const finiteNumberOr = (value: unknown, fallback: number) => {
-    const parsed = finiteNumber(value);
-    return parsed === null ? fallback : parsed;
+    return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 };
 
-const parseVec3 = (value: unknown) => {
-    if (!Array.isArray(value) || value.length < 3) return null;
-    const x = finiteNumber(value[0]);
-    const y = finiteNumber(value[1]);
-    const z = finiteNumber(value[2]);
-    return x === null || y === null || z === null ? null : new Vec3(x, y, z);
-};
-
-const parseMat3Rows = (value: unknown): Mat3Rows | null => {
-    if (!Array.isArray(value) || value.length < 3) return null;
-    const rows = value.slice(0, 3).map((row) => {
-        if (!Array.isArray(row) || row.length < 3) return null;
-        const values = row.slice(0, 3).map(finiteNumber);
-        return values.some(v => v === null) ? null : values as [number, number, number];
-    });
-    return rows.some(row => row === null) ? null : rows as Mat3Rows;
-};
-
-const fovFromCamera = (camera: any, fallbackFov: number) => {
-    const directFov = finiteNumber(camera.fov);
-    if (directFov !== null) return directFov;
-
-    const height = finiteNumber(camera.height);
-    const k = parseMat3Rows(camera.K);
-    const fy = k ? k[1][1] : finiteNumber(camera.fy);
-    if (height !== null && fy !== null && fy > 0) {
-        return 2 * Math.atan(height * 0.5 / fy) * 180 / Math.PI;
-    }
-
-    return fallbackFov;
-};
-
-const poseFromCameraToWorld = (position: Vec3, c2w: Mat3Rows, fov: number): NovelViewPose => {
-    // PlayCanvas cameras look down local -Z, while the matrix stores local +Z.
-    const target = new Vec3(
-        position.x - c2w[0][2],
-        position.y - c2w[1][2],
-        position.z - c2w[2][2]
-    );
-    const up = new Vec3(c2w[0][1], c2w[1][1], c2w[2][1]).normalize();
-    return { position, target, fov, up };
-};
-
-const isGeneratedType = (value: unknown): value is 'line' | 'oval' | 'grid' => {
+const isNovelViewType = (value: unknown): value is NovelViewType => {
     return value === 'line' || value === 'oval' || value === 'grid';
 };
 
-const parsePanelState = (value: unknown): NovelViewPanelState | null => {
-    const raw = (value as any)?.settings ?? value as any;
-    if (!raw || !isGeneratedType(raw.type)) return null;
+// parse generator settings saved in a project file, filling in defaults for
+// missing or invalid values
+const parseNovelViewPanelState = (value: unknown): NovelViewPanelState | null => {
+    const raw = value as any;
+    if (!raw || !isNovelViewType(raw.type)) return null;
 
     return {
         type: raw.type,
@@ -235,47 +180,5 @@ const parsePanelState = (value: unknown): NovelViewPanelState | null => {
     };
 };
 
-const importedNovelViewsFromCamerasJson = (json: unknown, fallbackFov: number): ImportedNovelViews => {
-    const cameras = Array.isArray(json) ? json : (json as any)?.cameras;
-    if (!Array.isArray(cameras) || cameras.length === 0 || cameras.length > 10000) {
-        throw new Error('cameras.json must contain between 1 and 10000 cameras.');
-    }
-
-    const settings = parsePanelState((json as any)?.novel_view) ?? parsePanelState(cameras[0]?.novel_view);
-    const poses = cameras.map((camera: any, index: number) => {
-        const fov = fovFromCamera(camera, fallbackFov);
-        const target = parseVec3(camera.target);
-        const position = parseVec3(camera.position);
-        if (position && target) {
-            return { position, target, fov, up: parseVec3(camera.up) ?? undefined };
-        }
-
-        const c2w = parseMat3Rows(camera.rotation);
-        if (position && c2w) {
-            return poseFromCameraToWorld(position, c2w, fov);
-        }
-
-        const r = parseMat3Rows(camera.R);
-        const t = parseVec3(camera.t);
-        if (r && t) {
-            const opencvPosition = new Vec3(
-                -(r[0][0] * t.x + r[1][0] * t.y + r[2][0] * t.z),
-                -(r[0][1] * t.x + r[1][1] * t.y + r[2][1] * t.z),
-                -(r[0][2] * t.x + r[1][2] * t.y + r[2][2] * t.z)
-            );
-            const opencvC2w: Mat3Rows = [
-                [r[0][0], -r[1][0], -r[2][0]],
-                [r[0][1], -r[1][1], -r[2][1]],
-                [r[0][2], -r[1][2], -r[2][2]]
-            ];
-            return poseFromCameraToWorld(opencvPosition, opencvC2w, fov);
-        }
-
-        throw new Error(`Camera ${index} is missing supported pose fields.`);
-    });
-
-    return { poses, settings };
-};
-
-export { generateNovelViews, importedNovelViewsFromCamerasJson };
-export type { GridOrder, ImportedNovelViews, NovelViewPanelState, NovelViewPose, NovelViewSettings, NovelViewType };
+export { generateNovelViews, parseNovelViewPanelState };
+export type { GridOrder, NovelViewPanelState, NovelViewPose, NovelViewSettings, NovelViewType };

@@ -10,7 +10,10 @@ import {
 } from 'playcanvas';
 
 import { Element, ElementType } from './element';
+import type { NovelViewGroup } from './novel-view-groups';
 import { vertexShader, fragmentShader } from './shaders/debug-shader';
+
+type GizmoPose = { position: Vec3, target: Vec3, up?: Vec3 };
 
 // temp vectors for frustum geometry calculation (module-scope to avoid allocations)
 const tmpForward = new Vec3();
@@ -77,7 +80,7 @@ class CameraPoseGizmos extends Element {
         // mark dirty when poses or scene bound change
         const markDirty = () => {
             this.dirty = true;
-            if (scene.events.invoke('camera.showPoses')) {
+            if (scene.events.invoke('camera.showPoses') || this.novelViewGroups().length > 0) {
                 scene.forceRender = true;
             }
         };
@@ -90,19 +93,39 @@ class CameraPoseGizmos extends Element {
         events.on('track.keysLoaded', markDirty);
         events.on('scene.boundChanged', markDirty);
         events.on('camera.poseSize', markDirty);
+        events.on('camera.showPoses', markDirty);
         events.on('novelView.active', markDirty);
         events.on('novelView.changed', markDirty);
+        events.on('novelView.editing', markDirty);
+        events.on('novelView.groupAdded', markDirty);
+        events.on('novelView.groupRemoved', markDirty);
+        events.on('novelView.groupChanged', markDirty);
     }
 
     destroy() {
         this.entity?.destroy();
     }
 
+    private invokeIfRegistered(name: string) {
+        const { events } = this.scene;
+        return events.functions.has(name) ? events.invoke(name) : null;
+    }
+
+    private novelViewGroups(): NovelViewGroup[] {
+        const groups: NovelViewGroup[] = this.invokeIfRegistered('novelView.groups') ?? [];
+        return groups.filter(group => group.visible);
+    }
+
+    // timeline cameras are hidden while a novel-view group is being edited
+    private showTimelinePoses() {
+        return !this.invokeIfRegistered('novelView.active') && !!this.scene.events.invoke('camera.showPoses');
+    }
+
     onPreRender() {
         const { scene } = this;
-        const novelViewActive = scene.events.functions.has('novelView.active') && !!scene.events.invoke('novelView.active');
-        const novelViewRendering = novelViewActive && !!scene.events.invoke('novelView.rendering');
-        const visible = !novelViewRendering && (novelViewActive || scene.events.invoke('camera.showPoses')) && scene.camera.renderOverlays;
+        const novelViewRendering = !!this.invokeIfRegistered('novelView.rendering');
+        const visible = !novelViewRendering && scene.camera.renderOverlays &&
+            (this.showTimelinePoses() || this.novelViewGroups().length > 0);
 
         if (visible && this.dirty) {
             this.dirty = false;
@@ -116,9 +139,19 @@ class CameraPoseGizmos extends Element {
     }
 
     private rebuildMesh() {
-        const novelViewActive = this.scene.events.functions.has('novelView.active') && !!this.scene.events.invoke('novelView.active');
-        const poses = this.scene.events.invoke(novelViewActive ? 'novelView.poses' : 'camera.poses') as { position: Vec3, target: Vec3, up?: Vec3 }[];
-        if (!poses || poses.length === 0) {
+        // timeline cameras are cyan, novel-view groups orange, and the group
+        // being edited yellow
+        const batches: { poses: GizmoPose[], color: number[] }[] = [];
+        if (this.showTimelinePoses()) {
+            batches.push({ poses: this.scene.events.invoke('camera.poses') ?? [], color: [0, 255, 255] });
+        }
+        const editing = this.invokeIfRegistered('novelView.editingGroup');
+        for (const group of this.novelViewGroups()) {
+            batches.push({ poses: group.poses, color: group === editing ? [255, 220, 0] : [255, 128, 0] });
+        }
+
+        const poses = batches.flatMap(batch => batch.poses);
+        if (poses.length === 0) {
             this.mesh.primitive[0].count = 0;
             return;
         }
@@ -183,13 +216,14 @@ class CameraPoseGizmos extends Element {
             pushLine(tmpTR, tmpUpTip);
         }
 
-        // timeline cameras are cyan; temporary novel-view cameras are orange
-        for (let i = 0; i < numVerts; i++) {
-            const off = i * 4;
-            colors[off] = novelViewActive ? 255 : 0;
-            colors[off + 1] = novelViewActive ? 128 : 255;
-            colors[off + 2] = novelViewActive ? 0 : 255;
-            colors[off + 3] = 255;
+        let off = 0;
+        for (const { poses: batchPoses, color } of batches) {
+            for (let i = 0; i < batchPoses.length * VERTS_PER_CAMERA; i++) {
+                colors[off++] = color[0];
+                colors[off++] = color[1];
+                colors[off++] = color[2];
+                colors[off++] = 255;
+            }
         }
 
         this.mesh.setPositions(positions);

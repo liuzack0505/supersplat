@@ -191,7 +191,7 @@ class ViewOptionsPanel extends Container {
 
         const cameraPoseSizeSlider = new SliderInput({
             class: 'settings-panel-row-slider',
-            min: 1,
+            min: 0.1,
             max: 30,
             precision: 2,
             value: 1

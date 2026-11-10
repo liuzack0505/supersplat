@@ -4,6 +4,10 @@
     min-height: 80px;
     padding: 4px 0px;
 
+    .novel-view-list & {
+        min-height: 0;
+    }
+
     .splat-item {
         display: flex;
         flex-direction: row;
@@ -17,7 +21,8 @@
             background-color: $bcg-darker;
         }
 
-        #splat-edit {
+        #splat-edit,
+        .novel-view-edit {
             margin: 0;
             flex-grow: 1;
             flex-shrink: 1;

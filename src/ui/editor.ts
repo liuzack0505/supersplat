@@ -284,8 +284,8 @@ class EditorUI {
             }
         });
 
-        events.function('show.novelViewImageSettings', () => {
-            return imageSettingsDialog.show({ novelViews: true });
+        events.function('show.novelViewImageSettings', (options: { camerasOnly?: boolean } = {}) => {
+            return imageSettingsDialog.show({ ...options, novelViews: true });
         });
 
         events.function('show.videoSettingsDialog', async () => {

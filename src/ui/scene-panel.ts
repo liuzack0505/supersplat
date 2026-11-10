@@ -3,6 +3,7 @@ import { Container, Label } from '@playcanvas/pcui';
 import { Events } from '../events';
 import { ColorPanel } from './color-panel';
 import { i18n } from './localization';
+import { NovelViewList } from './novel-view-list';
 import { SplatList } from './splat-list';
 import sceneImportSvg from './svg/import.svg';
 import sceneNewSvg from './svg/new.svg';
@@ -115,6 +116,7 @@ class ScenePanel extends Container {
 
         this.append(sceneHeader);
         this.append(splatListContainer);
+        this.append(new NovelViewList(events, tooltips));
         this.append(transformHeader);
         this.append(new Transform(events));
         this.append(new ColorPanel(events));
