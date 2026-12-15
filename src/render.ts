@@ -1,17 +1,31 @@
 import { MemoryFileSystem, WebPCodec, ZipFileSystem } from '@playcanvas/splat-transform';
-import { BufferTarget, EncodedPacket, EncodedVideoPacketSource, MkvOutputFormat, MovOutputFormat, Mp4OutputFormat, Output, StreamTarget, WebMOutputFormat } from 'mediabunny';
+import {
+    BufferTarget,
+    EncodedPacket,
+    EncodedVideoPacketSource,
+    MkvOutputFormat,
+    MovOutputFormat,
+    Mp4OutputFormat,
+    Output,
+    StreamTarget,
+    WebMOutputFormat
+} from 'mediabunny';
 import { Color, Mat4, path, Quat, Vec3 } from 'playcanvas';
 
+import type { TrackPose } from './camera-poses';
 import { ElementType } from './element';
-import { EquirectRenderer } from './equirect-renderer';
-import { Events } from './events';
+import type { Events } from './events';
+import type { LensSettings } from './lens';
 import type { NovelViewPose } from './novel-view';
 import { encodePng } from './png-writer';
-import { Scene } from './scene';
+import { ReferenceRenderer } from './reference-renderer';
+import type { CameraPose, ReferenceProjection, ReferenceSampling } from './reference-renderer';
+import type { Scene } from './scene';
 import { injectSphericalMetadata } from './spherical-metadata';
-import { Splat } from './splat';
+import type { Splat } from './splat';
 import { i18n } from './ui/localization';
-import { buildVideoEncoderConfig, getVideoCodecType, VideoSettings } from './video-config';
+import type { VideoSettings } from './video-config';
+import { buildVideoEncoderConfig, getVideoCodecType } from './video-config';
 
 const nullClr = new Color(0, 0, 0, 0);
 
@@ -25,9 +39,9 @@ type NovelViewJob = {
 type NovelViewFrame = {
     w: number;
     h: number;
-    fl: number;                 // focal length in pixels (square pixels)
-    transform: number[][];      // camera-to-world, 4x4 rows
-    file_path?: string;         // rendered image, when there is one
+    fl: number; // focal length in pixels (square pixels)
+    transform: number[][]; // camera-to-world, 4x4 rows
+    file_path?: string; // rendered image, when there is one
 };
 
 const novelViewPoseTransform = new Mat4();
@@ -36,10 +50,22 @@ const novelViewPoseForward = new Vec3();
 const novelViewModelCamera = new Mat4();
 
 // Lookup maps for video output format and codec configuration
-const FORMAT_CONFIG: Record<string, { create: (streaming: boolean) => Mp4OutputFormat | MovOutputFormat | MkvOutputFormat | WebMOutputFormat; extension: string }> = {
-    mp4: { create: streaming => new Mp4OutputFormat({ fastStart: streaming ? false : 'in-memory' }), extension: 'mp4' },
+const FORMAT_CONFIG: Record<
+    string,
+    {
+        create: (streaming: boolean) => Mp4OutputFormat | MovOutputFormat | MkvOutputFormat | WebMOutputFormat;
+        extension: string;
+    }
+> = {
+    mp4: {
+        create: (streaming) => new Mp4OutputFormat({ fastStart: streaming ? false : 'in-memory' }),
+        extension: 'mp4'
+    },
     webm: { create: () => new WebMOutputFormat(), extension: 'webm' },
-    mov: { create: streaming => new MovOutputFormat({ fastStart: streaming ? false : 'in-memory' }), extension: 'mov' },
+    mov: {
+        create: (streaming) => new MovOutputFormat({ fastStart: streaming ? false : 'in-memory' }),
+        extension: 'mov'
+    },
     mkv: { create: () => new MkvOutputFormat(), extension: 'mkv' }
 };
 
@@ -50,13 +76,12 @@ type ImageSettings = {
     width: number;
     height: number;
     transparentBg: boolean;
-    showDebug: boolean;
     format: 'png' | 'jpeg' | 'webp';
-    quality?: number;           // 0..1, jpeg only
+    quality?: number; // 0..1, jpeg only
     projection?: 'standard' | 'equirect';
     levelHorizon?: boolean;
     convertCoordinates?: boolean;
-    camerasOnly?: boolean;      // novel views: export cameras.json without rendering
+    camerasOnly?: boolean; // novel views: export cameras.json without rendering
     modelCoordinates?: boolean; // novel views: express cameras in the model's frame
 };
 
@@ -69,7 +94,9 @@ const isInvalidFilenameChar = (char: string) => {
 };
 
 const sanitizeFilename = (filename: string) => {
-    const sanitized = Array.from(filename, char => (isInvalidFilenameChar(char) ? '_' : char)).join('').trim();
+    const sanitized = Array.from(filename, (char) => (isInvalidFilenameChar(char) ? '_' : char))
+        .join('')
+        .trim();
     return sanitized.length > 0 ? sanitized : 'supersplat';
 };
 
@@ -88,10 +115,11 @@ const getImportedFilename = (filename: string) => {
     return path.getBasename(trimmed);
 };
 
-// sorting is submitted on the GPU immediately before each render
-const sortSplatsAndWait = (_scene: Scene, _splats: Splat[]) => Promise.resolve();
-
-const downloadFile = (data: ArrayBuffer | Uint8Array<ArrayBuffer>, filename: string, type = 'application/octet-stream') => {
+const downloadFile = (
+    data: ArrayBuffer | Uint8Array<ArrayBuffer>,
+    filename: string,
+    type = 'application/octet-stream'
+) => {
     const blob = new Blob([data], { type });
     const url = window.URL.createObjectURL(blob);
     const el = document.createElement('a');
@@ -119,31 +147,39 @@ type RenderCamera = {
     ortho_height?: number;
 };
 
-// Serialize the camera-to-world transform and pixel-space intrinsics used by
-// a rendered frame. Matrix values are emitted as rows for easy consumption.
+// Serialize the camera-to-world transform and pixel-space intrinsics of the
+// pose a frame was rendered from. Matrix values are emitted as rows for easy
+// consumption; camera axes are x right, y up, looking down -z.
 const serializeRenderCamera = (
-    scene: Scene,
+    pose: CameraPose,
+    referenceProjection: ReferenceProjection,
     settings: VideoSettings,
     id: number,
     timestamp: number,
-    sourceFrame: number,
-    position?: Vec3,
-    rotation?: Quat
+    sourceFrame: number
 ): RenderCamera => {
-    const camera = scene.camera;
-    const transform = position && rotation ?
-        new Mat4().setTRS(position, rotation, Vec3.ONE) :
-        camera.mainCamera.getWorldTransform();
-    const m = transform.data;
-    const projection = settings.projection === 'equirect' ? 'equirectangular' : camera.ortho ? 'orthographic' : 'perspective';
+    const { width, height } = settings;
+    const projection =
+        referenceProjection === 'equirect'
+            ? 'equirectangular'
+            : referenceProjection === 'ortho'
+              ? 'orthographic'
+              : 'perspective';
+
+    const back = pose.forward.clone().mulScalar(-1).normalize();
+    const right = new Vec3().cross(pose.up, back).normalize();
+    const up = new Vec3().cross(back, right);
 
     let fx: number | null = null;
     let fy: number | null = null;
+    let fov: number | null = null;
     if (projection === 'perspective') {
-        const focal = 0.5 * (camera.camera.horizontalFov ? settings.width : settings.height) /
-            Math.tan(0.5 * camera.fov * Math.PI / 180);
+        const focal = (0.5 * height) / Math.tan(0.5 * pose.fovY);
         fx = focal;
         fy = focal;
+        // the editor's field of view, which spans the larger image axis
+        const fovLarger = width > height ? 2 * Math.atan((Math.tan(0.5 * pose.fovY) * width) / height) : pose.fovY;
+        fov = (fovLarger * 180) / Math.PI;
     }
 
     return {
@@ -151,21 +187,21 @@ const serializeRenderCamera = (
         img_name: id.toString().padStart(6, '0'),
         timestamp,
         source_frame: sourceFrame,
-        width: settings.width,
-        height: settings.height,
+        width,
+        height,
         projection,
-        position: [m[12], m[13], m[14]],
+        position: [pose.position.x, pose.position.y, pose.position.z],
         rotation: [
-            [m[0], m[4], m[8]],
-            [m[1], m[5], m[9]],
-            [m[2], m[6], m[10]]
+            [right.x, up.x, back.x],
+            [right.y, up.y, back.y],
+            [right.z, up.z, back.z]
         ],
         fx,
         fy,
-        cx: settings.width * 0.5,
-        cy: settings.height * 0.5,
-        fov: projection === 'perspective' ? camera.fov : null,
-        ...(projection === 'orthographic' ? { ortho_height: camera.camera.orthoHeight } : {})
+        cx: width * 0.5,
+        cy: height * 0.5,
+        fov,
+        ...(projection === 'orthographic' ? { ortho_height: pose.orthoHeight } : {})
     };
 };
 
@@ -176,7 +212,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
     // set, otherwise the first visible splat's name
     const baseFilename = () => {
         const docName = events.invoke('doc.name');
-        const splats = (scene.getElementsByType(ElementType.splat) as Splat[]).filter(splat => splat.visible);
+        const splats = (scene.getElementsByType(ElementType.splat) as Splat[]).filter((splat) => splat.visible);
         const source = docName || (splats[0]?.name ?? 'supersplat');
         return sanitizeFilename(removeExtension(getImportedFilename(source)));
     };
@@ -186,6 +222,111 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
     // largest render target dimension the device supports; used by the render
     // dialogs to disable resolutions the gpu cannot produce
     events.function('render.maxTextureSize', () => scene.graphicsDevice.maxTextureSize);
+
+    // a reference renderer framed like the export: the editor's background
+    // (alpha 0 when transparent) and its camera's projection
+    const createReferenceRenderer = (width: number, height: number, is360: boolean, transparentBg: boolean) => {
+        const bg = events.invoke('bgClr') as Color;
+        const projection: ReferenceProjection = is360 ? 'equirect' : scene.camera.ortho ? 'ortho' : 'pinhole';
+        return new ReferenceRenderer(scene, events, {
+            width,
+            height,
+            projection,
+            background: transparentBg ? { r: 0, g: 0, b: 0, a: 0 } : { r: bg.r, g: bg.g, b: bg.b, a: 1 }
+        });
+    };
+
+    // how a reference render samples the camera's lens: its depth of field
+    // (standard projections only) and the sample count; the shutter is passed
+    // only when the camera moves across it
+    const lensSampling = (quality: ReferenceSampling['quality'], projection: ReferenceProjection, motion: boolean) => {
+        const lens = events.invoke('camera.lens') as LensSettings;
+        const dof = lens.depthOfField && projection === 'pinhole';
+        return {
+            quality,
+            fStop: dof ? lens.fStop : undefined,
+            focusDistance: dof ? (events.invoke('camera.focusDistance') as number) : undefined,
+            shutter: motion ? lens.shutterAngle / 360 : 0
+        };
+    };
+
+    // The camera across the lens's shutter, centred on animation time
+    // `center` (in frames). Only a camera on its animation track moves: the
+    // shutter's poses are then the track's, evaluated without moving the
+    // camera. A camera moved off the track counts as still, and every sample
+    // is its current pose.
+    const shutterPoses = (renderer: ReferenceRenderer, center: number, shutterFrames: number, level: boolean) => {
+        const centerPose = renderer.currentPose(level);
+        const trackPose = (frame: number) => events.invoke('camera.trackPose', frame) as TrackPose | null;
+        const onTrack = (() => {
+            const track = trackPose(center);
+            const camera = events.invoke('camera.getPose');
+            if (!track || !camera || (events.invoke('camera.poses') as unknown[]).length < 2) return false;
+            // within a hair of the track's pose, relative to the viewing distance
+            const tolerance = 1e-4 * Math.max(1e-3, track.position.distance(track.target));
+            const off = (a: { x: number; y: number; z: number }, b: Vec3) =>
+                Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) > tolerance;
+            // the field of view too: changing it keeps the position and target
+            return (
+                !off(camera.position, track.position) &&
+                !off(camera.target, track.target) &&
+                Math.abs(camera.fov - track.fov) <= 1e-3
+            );
+        })();
+        const motion = shutterFrames > 0 && onTrack;
+        const poseAt = (t: number): CameraPose => {
+            if (!motion) return centerPose;
+            return renderer.trackPose(trackPose(Math.max(0, center + (t - 0.5) * shutterFrames)), level);
+        };
+        return { poseAt, motion };
+    };
+
+    // The render preview: the current view through the reference renderer at
+    // width x height (framed for that aspect as the image export frames it),
+    // with the camera's lens: depth of field, and motion blur over one animation
+    // frame's shutter when the camera is animated. The renderer and its
+    // working buffers are kept between renders (rebuilt when the size or
+    // background changes) until render.releasePreview.
+    let previewRenderer: { renderer: ReferenceRenderer; key: string } | null = null;
+
+    // onProgress receives the frame so far while it renders, with an estimate
+    // of how far it has come (pixels reused: draw them before returning)
+    type PreviewFrame = { pixels: Uint8Array; width: number; height: number; progress?: number };
+    events.function(
+        'render.preview',
+        async (width: number, height: number, signal?: AbortSignal, onProgress?: (frame: PreviewFrame) => void) => {
+            const projection: ReferenceProjection = scene.camera.ortho ? 'ortho' : 'pinhole';
+            const bg = events.invoke('bgClr') as Color;
+            const key = `${width}x${height} ${projection} ${bg.r},${bg.g},${bg.b}`;
+            if (previewRenderer?.key !== key) {
+                previewRenderer?.renderer.destroy();
+                previewRenderer = { renderer: createReferenceRenderer(width, height, false, false), key };
+            }
+            const { renderer } = previewRenderer;
+            const lens = events.invoke('camera.lens') as LensSettings;
+            await renderer.sync();
+            // the paused animation time, fractional after playback, where the camera is posed
+            const center = events.invoke('timeline.time') as number;
+            const { poseAt, motion } = shutterPoses(
+                renderer,
+                center,
+                lens.motionBlur ? lens.shutterAngle / 360 : 0,
+                true
+            );
+            const frame = await renderer.renderFrame(poseAt, lensSampling(lens.samples, projection, motion), {
+                signal,
+                onProgress:
+                    onProgress &&
+                    ((progress) => onProgress({ pixels: progress.pixels, width, height, progress: progress.progress }))
+            });
+            return { pixels: frame.pixels, width, height } as PreviewFrame;
+        }
+    );
+
+    events.on('render.releasePreview', () => {
+        previewRenderer?.renderer.destroy();
+        previewRenderer = null;
+    });
 
     // wait for postrender to fire
     const postRender = () => {
@@ -201,127 +342,111 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
         });
     };
 
-    events.function('render.offscreen', async (width: number, height: number): Promise<Uint8Array> => {
-        try {
-            // start rendering to offscreen buffer only
-            scene.camera.startOffscreenMode(width, height);
-            scene.camera.renderOverlays = false;
-            scene.gizmoLayer.enabled = false;
+    // wait for postrender, giving up on abort or after timeout ms (a hidden
+    // tab stops rendering, so the frame may never come)
+    const postRenderWithin = (signal: AbortSignal | undefined, timeout: number) => {
+        return new Promise<void>((resolve, reject) => {
+            let timer: ReturnType<typeof setTimeout> = null;
+            const done = (error?: Error) => {
+                handle.off();
+                clearTimeout(timer);
+                signal?.removeEventListener('abort', onAbort);
+                if (error) reject(error);
+                else resolve();
+            };
+            const onAbort = () => done(new DOMException('The render was cancelled.', 'AbortError'));
+            const handle = scene.events.on('postrender', () => done());
+            if (Number.isFinite(timeout)) timer = setTimeout(() => done(new Error('render_timeout')), timeout);
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener('abort', onAbort);
+        });
+    };
 
-            // render the next frame
-            scene.forceRender = true;
+    // options.signal and options.timeout bound the wait for the frame; without
+    // them it waits for the next frame however long that takes
+    events.function(
+        'render.offscreen',
+        async (
+            width: number,
+            height: number,
+            options?: { signal?: AbortSignal; timeout?: number }
+        ): Promise<Uint8Array> => {
+            try {
+                // start rendering to offscreen buffer only
+                scene.camera.startOffscreenMode(width, height);
+                scene.camera.renderOverlays = false;
+                scene.gizmoLayer.enabled = false;
+                scene.centersLayer.enabled = false;
 
-            // for render to finish
-            await postRender();
-
-            // cpu-side buffer to read pixels into
-            const data = new Uint8Array(width * height * 4);
-
-            const { mainTarget, workTarget } = scene.camera;
-
-            scene.dataProcessor.copyRt(mainTarget, workTarget);
-
-            // read the rendered frame. the read must be immediate: nothing
-            // submits the shared command encoder outside the frame, so a
-            // deferred read maps the staging buffer before the copy above has
-            // run and returns zeros.
-            await workTarget.colorBuffer.read(0, 0, width, height, { renderTarget: workTarget, data, immediate: true });
-
-            // rows are read back top-down (0,0 at the top)
-            return data;
-        } finally {
-            scene.camera.endOffscreenMode();
-            scene.camera.renderOverlays = true;
-            scene.gizmoLayer.enabled = true;
-            scene.camera.camera.clearColor.set(0, 0, 0, 0);
-            scene.forceRender = true;       // repaint the viewport with normal rendering
-        }
-    });
-
-    events.function('render.image', async (imageSettings: ImageSettings, fileStream?: FileSystemWritableFileStream) => {
-        events.fire('startSpinner');
-
-        let equirect: EquirectRenderer | null = null;
-        let savedFov = 0;
-        let savedOrtho = false;
-
-        try {
-            const { width, height, transparentBg, showDebug, format, quality, projection, levelHorizon } = imageSettings;
-            const is360 = projection === 'equirect';
-
-            // in 360 mode the offscreen target is a square cube face; the
-            // equirect target holds the output-sized frame
-            const faceSize = Math.min(height, scene.graphicsDevice.maxTextureSize);
-
-            // start rendering to offscreen buffer only
-            scene.camera.startOffscreenMode(is360 ? faceSize : width, is360 ? faceSize : height);
-            scene.camera.renderOverlays = is360 ? false : showDebug;
-            scene.gizmoLayer.enabled = false;
-            if (!transparentBg) {
-                scene.camera.clearPass.setClearColor(events.invoke('bgClr'));
-            }
-
-            // cpu-side buffer to read pixels into
-            const data = new Uint8Array(width * height * 4);
-
-            if (is360) {
-                savedFov = scene.camera.fov;
-                savedOrtho = scene.camera.ortho;
-                equirect = new EquirectRenderer(scene.graphicsDevice, faceSize, width, height);
-                scene.camera.ortho = false;
-
-                // snapshot the current camera pose. supersplat cameras never
-                // roll, so with level horizon the capture frame is the
-                // camera yaw, otherwise yaw and pitch
-                const camPos = new Vec3().copy(scene.camera.position);
-                const qCapture = new Quat();
-                if (levelHorizon ?? true) {
-                    qCapture.setFromEulerAngles(0, scene.camera.azim, 0);
-                } else {
-                    qCapture.copy(scene.camera.mainCamera.getRotation());
-                }
-
-                // all faces share direction-independent clipping planes so
-                // near-plane culling cannot differ across a face boundary
-                const boundRadius = scene.bound.halfExtents.length();
-                const dist = new Vec3().sub2(scene.bound.center, camPos).length();
-                const far = dist + boundRadius;
-                const near = Math.max(1e-6, dist < boundRadius ? far / (1024 * 16) : dist - boundRadius);
-
-                const splats = (scene.getElementsByType(ElementType.splat) as Splat[]).filter(splat => splat.visible);
-                const qWorld = new Quat();
-
-                for (let face = 0; face < 6; face++) {
-                    qWorld.mul2(qCapture, EquirectRenderer.faceRotations[face]);
-                    scene.camera.setPoseOverride({ position: camPos, rotation: qWorld, fov: EquirectRenderer.faceFov, near, far });
-
-                    // faces view different directions, so each render must
-                    // wait for its own sort
-                    await sortSplatsAndWait(scene, splats);
-
-                    // render a frame and wait for it to finish
-                    scene.forceRender = true;
-                    await postRender();
-
-                    scene.dataProcessor.copyRt(scene.camera.mainTarget, equirect.faceTargets[face]);
-                }
-
-                // project the faces to the equirect target and read back
-                equirect.project();
-                await equirect.read(data);
-            } else {
                 // render the next frame
                 scene.forceRender = true;
 
                 // for render to finish
-                await postRender();
+                if (options) await postRenderWithin(options.signal, options.timeout ?? Infinity);
+                else await postRender();
+
+                // cpu-side buffer to read pixels into
+                const data = new Uint8Array(width * height * 4);
 
                 const { mainTarget, workTarget } = scene.camera;
 
                 scene.dataProcessor.copyRt(mainTarget, workTarget);
 
-                // read the rendered frame (immediate: see render.offscreen)
-                await workTarget.colorBuffer.read(0, 0, width, height, { renderTarget: workTarget, data, immediate: true });
+                // read the rendered frame. the read must be immediate: nothing
+                // submits the shared command encoder outside the frame, so a
+                // deferred read maps the staging buffer before the copy above has
+                // run and returns zeros.
+                await workTarget.colorBuffer.read(0, 0, width, height, {
+                    renderTarget: workTarget,
+                    data,
+                    immediate: true
+                });
+
+                // rows are read back top-down (0,0 at the top)
+                return data;
+            } finally {
+                scene.camera.endOffscreenMode();
+                scene.camera.renderOverlays = true;
+                scene.gizmoLayer.enabled = true;
+                scene.centersLayer.enabled = true;
+                scene.camera.camera.clearColor.set(0, 0, 0, 0);
+                scene.forceRender = true; // repaint the viewport with normal rendering
+            }
+        }
+    );
+
+    events.function('render.image', async (imageSettings: ImageSettings, fileStream?: FileSystemWritableFileStream) => {
+        events.fire('startSpinner');
+
+        try {
+            const { width, height, transparentBg, format, quality, projection, levelHorizon } = imageSettings;
+            const is360 = projection === 'equirect';
+
+            // cpu-side buffer to read pixels into
+            const data = new Uint8Array(width * height * 4);
+
+            const renderer = createReferenceRenderer(width, height, is360, transparentBg);
+            // keep playback from swapping a sequence frame (and destroying the
+            // resources the render binds) between its samples, and let a frame
+            // already loading land before binding
+            events.invoke('sequence.suspendPlayback');
+            try {
+                await events.invoke('sequence.idle');
+                await renderer.sync();
+                // the lens as the render preview uses it: depth of field, and
+                // one animation frame's shutter when the camera moves
+                const lens = events.invoke('camera.lens') as LensSettings;
+                // the paused animation time, fractional after playback, where the camera is posed
+                const center = events.invoke('timeline.time') as number;
+                const level = levelHorizon ?? true;
+                const shutter = lens.motionBlur ? lens.shutterAngle / 360 : 0;
+                const { poseAt, motion } = shutterPoses(renderer, center, shutter, level);
+                const sampling = lensSampling(lens.samples, renderer.projection, motion);
+                const frame = await renderer.renderFrame(poseAt, sampling);
+                data.set(frame.pixels);
+            } finally {
+                renderer.destroy();
+                events.invoke('sequence.resumePlayback');
             }
 
             let bytes: Uint8Array<ArrayBuffer>;
@@ -339,7 +464,11 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                     data[i] = 255;
                 }
 
-                const imageData = new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset, data.length), width, height);
+                const imageData = new ImageData(
+                    new Uint8ClampedArray(data.buffer, data.byteOffset, data.length),
+                    width,
+                    height
+                );
                 let blob: Blob;
                 if (typeof OffscreenCanvas !== 'undefined') {
                     const canvas = new OffscreenCanvas(width, height);
@@ -360,7 +489,11 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                     }
                     context.putImageData(imageData, 0, 0);
                     blob = await new Promise<Blob>((resolve, reject) => {
-                        canvas.toBlob(b => (b ? resolve(b) : reject(new Error('failed to encode jpeg'))), 'image/jpeg', quality ?? 0.9);
+                        canvas.toBlob(
+                            (b) => (b ? resolve(b) : reject(new Error('failed to encode jpeg'))),
+                            'image/jpeg',
+                            quality ?? 0.9
+                        );
                     });
                 }
                 bytes = new Uint8Array(await blob.arrayBuffer());
@@ -404,20 +537,6 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
 
             return false;
         } finally {
-            if (equirect) {
-                scene.camera.setPoseOverride(null);
-                scene.camera.fov = savedFov;
-                scene.camera.ortho = savedOrtho;
-                equirect.destroy();
-                equirect = null;
-            }
-
-            scene.camera.endOffscreenMode();
-            scene.camera.renderOverlays = true;
-            scene.gizmoLayer.enabled = true;
-            scene.camera.clearPass.setClearColor(nullClr);
-            scene.forceRender = true;       // repaint the viewport with normal rendering
-
             events.fire('stopSpinner');
         }
     });
@@ -443,7 +562,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
     // cameras land in the frame of the original splat data
     const novelViewModelTransform = () => {
         const splats = scene.getElementsByType(ElementType.splat) as Splat[];
-        const splat = (events.invoke('selection') as Splat) ?? splats.find(s => s.visible) ?? splats[0];
+        const splat = (events.invoke('selection') as Splat) ?? splats.find((s) => s.visible) ?? splats[0];
         if (!splat) {
             throw new Error(i18n.t('novel-view.no-model'));
         }
@@ -464,10 +583,16 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
     // rows. Camera axes follow the opengl convention used by transforms.json
     // (x right, y up, looking down -z) unless opencvAxes is set (y down,
     // looking down +z). With toModel the transform is in that model's frame
-    const novelViewFrame = (fov: number, width: number, height: number, opencvAxes: boolean, toModel: Mat4 | null): NovelViewFrame => {
-        const world = toModel ?
-            novelViewModelCamera.mul2(toModel, scene.camera.mainCamera.getWorldTransform()).data :
-            scene.camera.mainCamera.getWorldTransform().data;
+    const novelViewFrame = (
+        fov: number,
+        width: number,
+        height: number,
+        opencvAxes: boolean,
+        toModel: Mat4 | null
+    ): NovelViewFrame => {
+        const world = toModel
+            ? novelViewModelCamera.mul2(toModel, scene.camera.mainCamera.getWorldTransform()).data
+            : scene.camera.mainCamera.getWorldTransform().data;
 
         // a uniform model scale also scales the rotation axes; normalize them
         const sx = Math.hypot(world[0], world[1], world[2]);
@@ -476,7 +601,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
 
         // matches the horizontalFov the offscreen targets set for this size,
         // which camera-only export never creates
-        const focal = 0.5 * (width > height ? width : height) / Math.tan(0.5 * fov * Math.PI / 180);
+        const focal = (0.5 * (width > height ? width : height)) / Math.tan((0.5 * fov * Math.PI) / 180);
 
         return {
             w: width,
@@ -509,7 +634,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
             ...shared,
             frames: frames.map((frame) => {
                 const own = intrinsics(frame);
-                const differs = (Object.keys(own) as (keyof typeof own)[]).some(key => own[key] !== shared[key]);
+                const differs = (Object.keys(own) as (keyof typeof own)[]).some((key) => own[key] !== shared[key]);
                 return {
                     ...(frame.file_path ? { file_path: frame.file_path } : {}),
                     ...(differs ? own : {}),
@@ -529,15 +654,18 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
             return false;
         }
 
-        const {
-            width, height, transparentBg, showDebug, format, quality, convertCoordinates, camerasOnly, modelCoordinates
-        } = imageSettings;
+        const { width, height, transparentBg, format, quality, convertCoordinates, camerasOnly, modelCoordinates } =
+            imageSettings;
 
         let cancelled = false;
         const cancelHandler = events.on('progressCancel', () => {
             cancelled = true;
         });
-        events.fire('progressStart', i18n.t(camerasOnly ? 'novel-view.exporting-cameras' : 'novel-view.rendering'), true);
+        events.fire(
+            'progressStart',
+            i18n.t(camerasOnly ? 'novel-view.exporting-cameras' : 'novel-view.rendering'),
+            true
+        );
 
         const extension = format === 'jpeg' ? 'jpg' : format;
         const groupName = sanitizeFilename(name);
@@ -552,23 +680,24 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
 
         try {
             const toModel = modelCoordinates ? novelViewModelTransform() : null;
-            const showDirectoryPicker = (window as any).showDirectoryPicker;
             if (camerasOnly) {
                 // without a save picker, cameras.json is downloaded at the end
                 if (window.showSaveFilePicker) {
                     const handle = await window.showSaveFilePicker({
                         id: 'SuperSplatNovelViewCameras',
-                        types: [{
-                            description: 'JSON',
-                            accept: { 'application/json': ['.json'] }
-                        }],
+                        types: [
+                            {
+                                description: 'JSON',
+                                accept: { 'application/json': ['.json'] }
+                            }
+                        ],
                         suggestedName: camerasFilename
                     });
                     camerasFile = await handle.createWritable();
                 }
-            } else if (showDirectoryPicker) {
+            } else if (window.showDirectoryPicker) {
                 // each group renders into its own novel-views/<group> folder
-                const parent = await showDirectoryPicker({ id: 'SuperSplatNovelViewExport', mode: 'readwrite' });
+                const parent = await window.showDirectoryPicker({ id: 'SuperSplatNovelViewExport', mode: 'readwrite' });
                 const root = await parent.getDirectoryHandle('novel-views', { create: true });
                 const directory = await root.getDirectoryHandle(groupName, { create: true });
                 const firstEntry = await directory.values().next();
@@ -595,15 +724,16 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
             if (!camerasOnly) {
                 scene.camera.startOffscreenMode(width, height);
                 offscreen = true;
-                scene.camera.renderOverlays = showDebug;
+                scene.camera.renderOverlays = false;
                 scene.gizmoLayer.enabled = false;
+                scene.centersLayer.enabled = false;
                 scene.camera.clearPass.setClearColor(transparentBg ? nullClr : events.invoke('bgClr'));
                 scene.lockedRenderMode = true;
             }
 
             const data = camerasOnly ? null : new Uint8Array(width * height * 4);
             // cancelled is changed asynchronously by the progress callback
-            // eslint-disable-next-line no-unmodified-loop-condition
+
             for (let i = 0; i < poses.length && !cancelled; i++) {
                 const pose = poses[i];
                 applyNovelViewPose(pose);
@@ -616,7 +746,11 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
 
                     const { mainTarget, workTarget } = scene.camera;
                     scene.dataProcessor.copyRt(mainTarget, workTarget);
-                    await workTarget.colorBuffer.read(0, 0, width, height, { renderTarget: workTarget, data, immediate: true });
+                    await workTarget.colorBuffer.read(0, 0, width, height, {
+                        renderTarget: workTarget,
+                        data,
+                        immediate: true
+                    });
 
                     let bytes: Uint8Array<ArrayBuffer>;
                     if (format === 'png') {
@@ -645,7 +779,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
 
                 events.fire('progressUpdate', {
                     text: i18n.t('novel-view.rendering-view', { current: i + 1, total: poses.length }),
-                    progress: 100 * (i + 1) / poses.length
+                    progress: (100 * (i + 1)) / poses.length
                 });
             }
 
@@ -667,7 +801,11 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                 if (!cancelled) {
                     const zipData = zipMemory.results.get('novel-views.zip');
                     if (!zipData) throw new Error('failed to create novel-view archive');
-                    downloadFile(new Uint8Array(zipData), `${baseFilename()}-novel-views-${groupName}.zip`, 'application/zip');
+                    downloadFile(
+                        new Uint8Array(zipData),
+                        `${baseFilename()}-novel-views-${groupName}.zip`,
+                        'application/zip'
+                    );
                 }
             }
             return !cancelled;
@@ -676,7 +814,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                 await events.invoke('showPopup', {
                     type: 'error',
                     header: i18n.t('panel.render.failed'),
-                    message: `'${(error as any).message ?? error}'`
+                    message: `'${(error as Error).message ?? error}'`
                 });
             }
             return false;
@@ -688,6 +826,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                 scene.camera.endOffscreenMode();
                 scene.camera.renderOverlays = true;
                 scene.gizmoLayer.enabled = true;
+                scene.centersLayer.enabled = true;
                 scene.camera.clearPass.setClearColor(nullClr);
                 scene.lockedRenderMode = false;
             }
@@ -701,7 +840,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
     // export the cameras of several novel-view groups to a single
     // transforms.json: intrinsics and camera-to-world transforms only
     events.function('render.novelViewCameras', async (jobs: NovelViewJob[], imageSettings: ImageSettings) => {
-        if (jobs.length === 0 || jobs.some(job => job.poses.length === 0 || job.poses.length > 10000)) {
+        if (jobs.length === 0 || jobs.some((job) => job.poses.length === 0 || job.poses.length > 10000)) {
             return false;
         }
 
@@ -717,10 +856,12 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
             if (window.showSaveFilePicker) {
                 const handle = await window.showSaveFilePicker({
                     id: 'SuperSplatNovelViewCameras',
-                    types: [{
-                        description: 'JSON',
-                        accept: { 'application/json': ['.json'] }
-                    }],
+                    types: [
+                        {
+                            description: 'JSON',
+                            accept: { 'application/json': ['.json'] }
+                        }
+                    ],
                     suggestedName: filename
                 });
                 file = await handle.createWritable();
@@ -749,7 +890,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                 await events.invoke('showPopup', {
                     type: 'error',
                     header: i18n.t('panel.render.failed'),
-                    message: `'${(error as any).message ?? error}'`
+                    message: `'${(error as Error).message ?? error}'`
                 });
             }
             return false;
@@ -766,20 +907,36 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
         const renderImpl = async () => {
             events.fire('progressStart', i18n.t('panel.render.render-video'), true);
 
+            // cancelling stops between frames, and between a frame's samples
             let cancelled = false;
+            const cancelController = new AbortController();
             const cancelHandler = events.on('progressCancel', () => {
                 cancelled = true;
+                cancelController.abort();
             });
 
             let encoder: VideoEncoder | null = null;
-            let equirect: EquirectRenderer | null = null;
-            let savedFov = 0;
-            let savedOrtho = false;
+            let referenceRenderer: ReferenceRenderer | null = null;
             let output: Output | null = null;
             let muxerWrites = Promise.resolve();
 
+            // keep playback from swapping a sequence frame in between preparing and capturing one
+            events.invoke('sequence.suspendPlayback');
+
             try {
-                const { startFrame, endFrame, frameRate, width, height, bitrate, transparentBg, showDebug, exportCameras, format, codec: codecChoice, projection, levelHorizon } = videoSettings;
+                const {
+                    startFrame,
+                    endFrame,
+                    frameRate,
+                    width,
+                    height,
+                    transparentBg,
+                    exportCameras,
+                    format,
+                    codec: codecChoice,
+                    projection,
+                    levelHorizon
+                } = videoSettings;
 
                 const is360 = projection === 'equirect';
 
@@ -788,7 +945,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                 // last (fastStart false) instead of streaming to disk
                 const taggable = is360 && (format === 'mp4' || format === 'mov');
 
-                const target = (fileStream && !taggable) ? new StreamTarget(fileStream) : new BufferTarget();
+                const target = fileStream && !taggable ? new StreamTarget(fileStream) : new BufferTarget();
 
                 // Configure output format and codec from lookup maps (default to mp4/h264)
                 const formatConfig = FORMAT_CONFIG[format] ?? FORMAT_CONFIG.mp4;
@@ -832,17 +989,17 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                             // drives backpressure in the encode loop, and every
                             // write has settled before output.finalize().
                             muxerWrites = muxerWrites
-                            .then(async () => {
-                                if (!muxerError) {
-                                    await videoSource.add(encodedPacket, meta);
-                                }
-                            })
-                            .catch((error) => {
-                                muxerError = error instanceof Error ? error : new Error(String(error));
-                            })
-                            .finally(() => {
-                                muxerQueueSize--;
-                            });
+                                .then(async () => {
+                                    if (!muxerError) {
+                                        await videoSource.add(encodedPacket, meta);
+                                    }
+                                })
+                                .catch((error) => {
+                                    muxerError = error instanceof Error ? error : new Error(String(error));
+                                })
+                                .finally(() => {
+                                    muxerQueueSize--;
+                                });
                         },
                         error: (error) => {
                             encoderError = error;
@@ -861,69 +1018,19 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
 
                 encoder = createEncoder();
 
-                // in 360 mode the offscreen target is a square cube face; the
-                // equirect target holds the output-sized frame
-                const faceSize = Math.min(height, scene.graphicsDevice.maxTextureSize);
-
-                // start rendering to offscreen buffer only
-                scene.camera.startOffscreenMode(is360 ? faceSize : width, is360 ? faceSize : height);
-                scene.camera.renderOverlays = is360 ? false : showDebug;
-                scene.gizmoLayer.enabled = false;
-                if (!transparentBg) {
-                    scene.camera.clearPass.setClearColor(events.invoke('bgClr'));
-                }
+                // the viewport doesn't redraw as the timeline moves the camera
                 scene.lockedRenderMode = true;
-
-                if (is360) {
-                    savedFov = scene.camera.fov;
-                    savedOrtho = scene.camera.ortho;
-                    equirect = new EquirectRenderer(scene.graphicsDevice, faceSize, width, height);
-                    scene.camera.ortho = false;
-                }
 
                 // cpu-side buffer to read pixels into
                 const data = new Uint8Array(width * height * 4);
 
-                // remember last camera position so we can skip sorting if the camera didn't move
-                const last_pos = new Vec3(0, 0, 0);
-                const last_forward = new Vec3(1, 0, 0);
-
-                // helper to sort splats and wait for completion
-                const sortAndWait = (splats: Splat[]) => sortSplatsAndWait(scene, splats);
-
-                // prepare the frame for rendering, returns the newly loaded splat if any
-                const prepareFrame = async (frameTime: number, skipSort = false): Promise<Splat | null> => {
-                    // Fire timeline.time for camera animation interpolation
+                // move to a frame: the timeline poses the camera and sequences load
+                // their frame
+                const prepareFrame = async (frameTime: number) => {
                     events.fire('timeline.time', frameTime);
-
-                    // Wait for PLY sequence to load the frame if present
-                    const newSplat = await events.invoke('plysequence.setFrameAsync', Math.floor(frameTime)) as Splat | null;
-
+                    await events.invoke('plysequence.setFrameAsync', Math.floor(frameTime));
                     // manually update the camera so position and rotation are correct
                     scene.camera.onUpdate(0);
-
-                    // 360 capture re-sorts per cube face, so skip sorting here
-                    if (skipSort) {
-                        return newSplat;
-                    }
-
-                    // If a new PLY was loaded, sort and wait for completion
-                    if (newSplat) {
-                        await sortAndWait([newSplat]);
-                    } else {
-                        // No new PLY - sort existing splats if camera moved
-                        const pos = scene.camera.position;
-                        const forward = scene.camera.forward;
-                        if (!last_pos.equals(pos) || !last_forward.equals(forward)) {
-                            last_pos.copy(pos);
-                            last_forward.copy(forward);
-
-                            const splats = (scene.getElementsByType(ElementType.splat) as Splat[]).filter(splat => splat.visible);
-                            await sortAndWait(splats);
-                        }
-                    }
-
-                    return newSplat;
                 };
 
                 // wrap and submit the pixels currently in the data buffer
@@ -945,7 +1052,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                     }
                     // muxerQueueSize is decremented by the write chain settling
                     // during the await
-                    // eslint-disable-next-line no-unmodified-loop-condition
+
                     while (muxerQueueSize > MAX_QUEUE_SIZE) {
                         await muxerWrites;
                     }
@@ -968,142 +1075,59 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                     videoFrame.close();
                 };
 
-                // capture the current video frame
-                const captureFrame = async (frameTime: number) => {
-                    const { mainTarget, workTarget } = scene.camera;
-
-                    scene.dataProcessor.copyRt(mainTarget, workTarget);
-
-                    // read the rendered frame (immediate: see render.offscreen)
-                    await workTarget.colorBuffer.read(0, 0, width, height, { renderTarget: workTarget, data, immediate: true });
-
-                    await encodeFrame(frameTime);
-                };
-
                 const animFrameRate = events.invoke('timeline.frameRate');
                 const duration = (endFrame - startFrame) / animFrameRate;
-                const totalFrames = Math.floor(duration * frameRate) + 1;
                 const renderCameras: RenderCamera[] = [];
 
-                // work objects for 360 capture
-                const camPos = new Vec3();
-                const vec = new Vec3();
-                const qCapture = new Quat();
-                const qWorld = new Quat();
-
-                // capture a 360 frame: render the six cube faces from the
-                // animated camera position, re-sorting splats per face
-                // direction, then project to equirect and encode
-                const capture360 = async (frameTime: number) => {
-                    // snapshot the animated camera pose. supersplat cameras
-                    // never roll, so with level horizon the capture frame is
-                    // the camera yaw, otherwise yaw and pitch
-                    camPos.copy(scene.camera.position);
-                    if (levelHorizon ?? true) {
-                        qCapture.setFromEulerAngles(0, scene.camera.azim, 0);
-                    } else {
-                        qCapture.copy(scene.camera.mainCamera.getRotation());
-                    }
-
-                    // all faces share direction-independent clipping planes so
-                    // near-plane culling cannot differ across a face boundary
-                    const boundRadius = scene.bound.halfExtents.length();
-                    const dist = vec.sub2(scene.bound.center, camPos).length();
-                    const far = dist + boundRadius;
-                    const near = Math.max(1e-6, dist < boundRadius ? far / (1024 * 16) : dist - boundRadius);
-
-                    const splats = (scene.getElementsByType(ElementType.splat) as Splat[]).filter(splat => splat.visible);
-
-                    for (let face = 0; face < 6; face++) {
-                        // check for cancellation
-                        if (cancelled) return;
-
-                        qWorld.mul2(qCapture, EquirectRenderer.faceRotations[face]);
-                        scene.camera.setPoseOverride({ position: camPos, rotation: qWorld, fov: EquirectRenderer.faceFov, near, far });
-
-                        // faces view different directions, so each render must
-                        // wait for its own sort
-                        await sortAndWait(splats);
-
-                        // render a frame
-                        scene.lockedRender = true;
-
-                        // wait for render to finish
-                        await postRender();
-
-                        scene.dataProcessor.copyRt(scene.camera.mainTarget, equirect.faceTargets[face]);
-
-                        const frameIndex = Math.round(frameTime * frameRate);
-                        events.fire('progressUpdate', {
-                            text: i18n.t('panel.render.rendering', { ellipsis: true }),
-                            progress: 100 * (frameIndex + (face + 1) / 6) / totalFrames
-                        });
-                    }
-
-                    // project the faces to the equirect target and encode
-                    equirect.project();
-                    await equirect.read(data);
-                    await encodeFrame(frameTime);
-                };
-
+                // each frame: the editor's gaussians read in place, the camera
+                // sampled across the shutter for motion blur
+                referenceRenderer = createReferenceRenderer(width, height, is360, transparentBg);
                 for (let frameTime = 0; frameTime <= duration; frameTime += 1.0 / frameRate) {
                     // check for cancellation
                     if (cancelled) break;
 
-                    if (is360) {
-                        // restore animated-pose evaluation before the timeline
-                        // advances (fov feeds the tween-to-position mapping)
-                        scene.camera.setPoseOverride(null);
-                        scene.camera.fov = savedFov;
+                    const center = startFrame + frameTime * animFrameRate;
+                    await prepareFrame(center);
+                    await referenceRenderer.sync();
 
-                        // prepare the frame (loads PLY if needed, updates camera)
-                        await prepareFrame(startFrame + frameTime * animFrameRate, true);
+                    // the lens's shutter spans that fraction of the frame interval, in animation frames
+                    const lens = events.invoke('camera.lens') as LensSettings;
+                    const shutterFrames = lens.motionBlur ? ((lens.shutterAngle / 360) * animFrameRate) / frameRate : 0;
+                    const level = levelHorizon ?? true;
+                    const { poseAt, motion } = shutterPoses(referenceRenderer, center, shutterFrames, level);
+                    const sampling = lensSampling(lens.samples, referenceRenderer.projection, motion);
 
-                        if (exportCameras) {
-                            const position = scene.camera.position.clone();
-                            const rotation = (levelHorizon ?? true) ?
-                                new Quat().setFromEulerAngles(0, scene.camera.azim, 0) :
-                                scene.camera.mainCamera.getRotation().clone();
-                            renderCameras.push(serializeRenderCamera(
-                                scene,
+                    // the camera at the centre of the frame's shutter
+                    if (exportCameras) {
+                        renderCameras.push(
+                            serializeRenderCamera(
+                                poseAt(0.5),
+                                referenceRenderer.projection,
                                 videoSettings,
                                 renderCameras.length,
                                 frameTime,
-                                startFrame + frameTime * animFrameRate,
-                                position,
-                                rotation
-                            ));
-                        }
-
-                        await capture360(frameTime);
-                    } else {
-                        // prepare the frame (loads PLY if needed, updates camera, sorts)
-                        await prepareFrame(startFrame + frameTime * animFrameRate);
-
-                        if (exportCameras) {
-                            renderCameras.push(serializeRenderCamera(
-                                scene,
-                                videoSettings,
-                                renderCameras.length,
-                                frameTime,
-                                startFrame + frameTime * animFrameRate
-                            ));
-                        }
-
-                        // render a frame
-                        scene.lockedRender = true;
-
-                        // wait for render to finish
-                        await postRender();
-
-                        // wait for capture
-                        await captureFrame(frameTime);
-
-                        events.fire('progressUpdate', {
-                            text: i18n.t('panel.render.rendering', { ellipsis: true }),
-                            progress: 100 * frameTime / duration
-                        });
+                                center
+                            )
+                        );
                     }
+
+                    let frame;
+                    try {
+                        frame = await referenceRenderer.renderFrame(poseAt, sampling, {
+                            signal: cancelController.signal
+                        });
+                    } catch (error) {
+                        // a cancelled frame is dropped, not a failure
+                        if (cancelled) break;
+                        throw error;
+                    }
+                    data.set(frame.pixels);
+                    await encodeFrame(frameTime);
+
+                    events.fire('progressUpdate', {
+                        text: i18n.t('panel.render.rendering', { ellipsis: true }),
+                        progress: (100 * frameTime) / duration
+                    });
                 }
 
                 // Flush and finalize output
@@ -1183,7 +1207,7 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                 await events.invoke('showPopup', {
                     type: 'error',
                     header: i18n.t('panel.render.failed'),
-                    message: `'${(error as any).message ?? error}'`
+                    message: `'${(error as Error).message ?? error}'`
                 });
                 return false;
             } finally {
@@ -1192,21 +1216,13 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
                 }
                 cancelHandler.off();
 
-                if (equirect) {
-                    scene.camera.setPoseOverride(null);
-                    scene.camera.fov = savedFov;
-                    scene.camera.ortho = savedOrtho;
-                    equirect.destroy();
-                    equirect = null;
-                }
+                referenceRenderer?.destroy();
+                referenceRenderer = null;
 
-                scene.camera.endOffscreenMode();
-                scene.camera.renderOverlays = true;
-                scene.gizmoLayer.enabled = true;
-                scene.camera.clearPass.setClearColor(nullClr);
                 scene.lockedRenderMode = false;
-                scene.forceRender = true;       // camera likely moved, finish with normal render
+                scene.forceRender = true; // camera likely moved, finish with normal render
 
+                events.invoke('sequence.resumePlayback');
                 events.fire('progressEnd');
             }
         };
@@ -1214,6 +1230,145 @@ const registerRenderEvents = (scene: Scene, events: Events) => {
         // Acquire a Web Lock during encoding to signal the browser that this tab is
         // actively working, which helps prevent aggressive background throttling and
         // codec reclamation.
+        if (navigator.locks) {
+            return navigator.locks.request('supersplat-video-render', renderImpl);
+        }
+        return renderImpl();
+    });
+
+    // the video's frames as numbered PNG files (name_0000.png, ...) written into
+    // a folder, one frame encoded and written at a time. Returns false when
+    // cancelled, declined or failed; frames already written stay on disk.
+    events.function('render.sequence', async (videoSettings: VideoSettings, directory: FileSystemDirectoryHandle) => {
+        const base = baseFilename();
+
+        // An earlier sequence of the same name in the folder would be overwritten
+        // frame by frame, and a longer one would leave its trailing frames mixed
+        // in. Ask first, then remove all of its frames.
+        const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const frameName = new RegExp(`^${escaped}_\\d{4,}\\.png$`);
+        const existing: string[] = [];
+        for await (const [name, handle] of directory.entries()) {
+            if (handle.kind === 'file' && frameName.test(name)) {
+                existing.push(name);
+            }
+        }
+        if (existing.length > 0) {
+            const result = await events.invoke('showPopup', {
+                type: 'yesno',
+                header: i18n.t('popup.render-video.replace-sequence'),
+                message: i18n.t('popup.render-video.replace-sequence-message', {
+                    number: existing.length,
+                    name: `${base}_0000.png`
+                })
+            });
+            if (result?.action !== 'yes') {
+                return false;
+            }
+            for (const name of existing) {
+                await directory.removeEntry(name);
+            }
+        }
+
+        const renderImpl = async () => {
+            events.fire('progressStart', i18n.t('panel.render.render-video'), true);
+
+            let cancelled = false;
+            const cancelController = new AbortController();
+            const cancelHandler = events.on('progressCancel', () => {
+                cancelled = true;
+                cancelController.abort();
+            });
+
+            let referenceRenderer: ReferenceRenderer | null = null;
+
+            // keep playback from swapping a sequence frame in between preparing and capturing one
+            events.invoke('sequence.suspendPlayback');
+
+            try {
+                const { startFrame, endFrame, frameRate, width, height, transparentBg, projection, levelHorizon } =
+                    videoSettings;
+
+                const animFrameRate = events.invoke('timeline.frameRate');
+                const duration = (endFrame - startFrame) / animFrameRate;
+                const frameCount = Math.floor(duration * frameRate + 1e-6) + 1;
+                const digits = Math.max(4, String(frameCount - 1).length);
+
+                // the viewport doesn't redraw as the timeline moves the camera
+                scene.lockedRenderMode = true;
+
+                referenceRenderer = createReferenceRenderer(width, height, projection === 'equirect', transparentBg);
+                for (let index = 0; index < frameCount; index++) {
+                    if (cancelled) break;
+
+                    // move to the frame: the timeline poses the camera and sequences load their frame
+                    const frameTime = index / frameRate;
+                    const center = startFrame + frameTime * animFrameRate;
+                    events.fire('timeline.time', center);
+                    await events.invoke('plysequence.setFrameAsync', Math.floor(center));
+                    scene.camera.onUpdate(0);
+                    await referenceRenderer.sync();
+
+                    // the lens's shutter spans that fraction of the frame interval, in animation frames
+                    const lens = events.invoke('camera.lens') as LensSettings;
+                    const shutterFrames = lens.motionBlur ? ((lens.shutterAngle / 360) * animFrameRate) / frameRate : 0;
+                    const { poseAt, motion } = shutterPoses(
+                        referenceRenderer,
+                        center,
+                        shutterFrames,
+                        levelHorizon ?? true
+                    );
+                    const sampling = lensSampling(lens.samples, referenceRenderer.projection, motion);
+                    let frame;
+                    try {
+                        frame = await referenceRenderer.renderFrame(poseAt, sampling, {
+                            signal: cancelController.signal
+                        });
+                    } catch (error) {
+                        // a cancelled frame is dropped, not a failure
+                        if (cancelled) break;
+                        throw error;
+                    }
+
+                    const bytes = await encodePng(frame.pixels, width, height);
+                    const name = `${base}_${String(index).padStart(digits, '0')}.png`;
+                    const file = await directory.getFileHandle(name, { create: true });
+                    const writable = await file.createWritable();
+                    try {
+                        await writable.write(bytes);
+                    } finally {
+                        await writable.close();
+                    }
+
+                    events.fire('progressUpdate', {
+                        text: i18n.t('panel.render.rendering', { ellipsis: true }),
+                        progress: (100 * (index + 1)) / frameCount
+                    });
+                }
+
+                return !cancelled;
+            } catch (error) {
+                await events.invoke('showPopup', {
+                    type: 'error',
+                    header: i18n.t('panel.render.failed'),
+                    message: `'${(error as Error).message ?? error}'`
+                });
+                return false;
+            } finally {
+                cancelHandler.off();
+
+                referenceRenderer?.destroy();
+                referenceRenderer = null;
+
+                scene.lockedRenderMode = false;
+                scene.forceRender = true; // camera likely moved, finish with normal render
+
+                events.invoke('sequence.resumePlayback');
+                events.fire('progressEnd');
+            }
+        };
+
+        // as for video: keep the tab from being throttled while it renders
         if (navigator.locks) {
             return navigator.locks.request('supersplat-video-render', renderImpl);
         }

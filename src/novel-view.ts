@@ -40,7 +40,7 @@ type NovelViewPanelState = NovelViewSettings & {
 };
 
 const rotateAroundAxis = (vector: Vec3, axis: Vec3, angle: number) => {
-    const radians = angle * Math.PI / 180;
+    const radians = (angle * Math.PI) / 180;
     const cos = Math.cos(radians);
     const sin = Math.sin(radians);
     const dot = axis.dot(vector);
@@ -86,21 +86,25 @@ const generateNovelViews = (settings: NovelViewSettings): NovelViewPose[] => {
         const count = Math.max(1, Math.round(settings.count));
         for (let i = 0; i < count; i++) {
             const t = count === 1 ? 0.5 : i / (count - 1);
-            positions.push(new Vec3(
-                settings.startX + (settings.endX - settings.startX) * t,
-                y,
-                settings.startZ + (settings.endZ - settings.startZ) * t
-            ));
+            positions.push(
+                new Vec3(
+                    settings.startX + (settings.endX - settings.startX) * t,
+                    y,
+                    settings.startZ + (settings.endZ - settings.startZ) * t
+                )
+            );
         }
     } else if (settings.type === 'oval') {
         const count = Math.max(1, Math.round(settings.count));
         for (let i = 0; i < count; i++) {
-            const theta = 2 * Math.PI * i / count;
-            positions.push(new Vec3(
-                settings.centerX + settings.offsetX + settings.radiusX * Math.cos(theta),
-                y,
-                settings.centerZ + settings.offsetZ + settings.radiusZ * Math.sin(theta)
-            ));
+            const theta = (2 * Math.PI * i) / count;
+            positions.push(
+                new Vec3(
+                    settings.centerX + settings.offsetX + settings.radiusX * Math.cos(theta),
+                    y,
+                    settings.centerZ + settings.offsetZ + settings.radiusZ * Math.sin(theta)
+                )
+            );
         }
     } else {
         const columns = Math.max(1, Math.round(settings.columns));
@@ -150,7 +154,7 @@ const isNovelViewType = (value: unknown): value is NovelViewType => {
 // parse generator settings saved in a project file, filling in defaults for
 // missing or invalid values
 const parseNovelViewPanelState = (value: unknown): NovelViewPanelState | null => {
-    const raw = value as any;
+    const raw = value as Record<string, unknown> | null;
     if (!raw || !isNovelViewType(raw.type)) return null;
 
     return {

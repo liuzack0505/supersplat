@@ -1,6 +1,14 @@
-import { EventHandle } from 'playcanvas';
+import type { EventHandle } from 'playcanvas';
 
-import { Events } from './events';
+import type { Events } from './events';
+
+type TimelineData = Partial<{
+    frames: number;
+    frameRate: number;
+    frame: number;
+    smoothness: number;
+    loop: boolean;
+}>;
 
 /**
  * Register global timeline events.
@@ -15,8 +23,12 @@ const registerTimelineEvents = (events: Events) => {
 
     // current frame
     let frame = 0;
+    // the playhead's animation time: fractional during playback, and kept when
+    // it pauses, where the camera stays posed
+    let playheadTime = 0;
 
     const setFrame = (value: number) => {
+        playheadTime = value;
         if (value !== frame) {
             frame = value;
             events.fire('timeline.frame', frame);
@@ -25,6 +37,15 @@ const registerTimelineEvents = (events: Events) => {
 
     events.function('timeline.frame', () => {
         return frame;
+    });
+
+    events.function('timeline.time', () => {
+        return playheadTime;
+    });
+
+    // whoever poses the scene at a time (playback, video export) moves the playhead there
+    events.on('timeline.time', (time: number) => {
+        playheadTime = time;
     });
 
     events.on('timeline.setFrame', (value: number) => {
@@ -108,13 +129,23 @@ const registerTimelineEvents = (events: Events) => {
     let animHandle: EventHandle = null;
 
     const play = () => {
+        // with loop off, playing from the last frame starts over from the first
+        if (!loop && frame >= frames - 1) {
+            setFrame(0);
+        }
         let time = frame;
 
         // handle application update tick
         animHandle = events.on('update', (dt: number) => {
-            time = (time + dt * frameRate) % frames;
+            time += dt * frameRate;
+            // with loop off, stop on the last frame instead of wrapping to the first
+            const end = !loop && time >= frames - 1;
+            time = loop ? time % frames : Math.min(time, frames - 1);
             setFrame(Math.floor(time));
             events.fire('timeline.time', time);
+            if (end) {
+                setPlaying(false);
+            }
         });
     };
 
@@ -128,6 +159,10 @@ const registerTimelineEvents = (events: Events) => {
 
     const setPlaying = (value: boolean) => {
         if (value && events.functions.has('novelView.active') && events.invoke('novelView.active')) {
+            return;
+        }
+        // a single frame without looping has nothing to play
+        if (value && !loop && frames <= 1) {
             return;
         }
         if (value !== playing) {
@@ -165,13 +200,13 @@ const registerTimelineEvents = (events: Events) => {
     // Key navigation - delegates to active track's keys
     const skipToKey = (dir: 'forward' | 'back') => {
         // ignore keys beyond the end of the timeline - they don't play
-        const keys = (events.invoke('track.keys') as number[] ?? []).filter(k => k < frames);
+        const keys = ((events.invoke('track.keys') as number[]) ?? []).filter((k) => k < frames);
 
         if (keys.length > 0) {
             const orderedKeys = keys.slice().sort((a, b) => a - b);
             const l = orderedKeys.length;
 
-            const nextKeyIndex = orderedKeys.findIndex(k => (dir === 'back' ? k >= frame : k > frame));
+            const nextKeyIndex = orderedKeys.findIndex((k) => (dir === 'back' ? k >= frame : k > frame));
 
             if (nextKeyIndex === -1) {
                 setFrame(orderedKeys[dir === 'back' ? l - 1 : 0]);
@@ -208,11 +243,12 @@ const registerTimelineEvents = (events: Events) => {
         };
     });
 
-    events.function('docDeserialize.timeline', (data: any = {}) => {
+    events.function('docDeserialize.timeline', (data: TimelineData = {}) => {
         // Set values
         frames = data.frames ?? 180;
         frameRate = data.frameRate ?? 30;
         frame = data.frame ?? 0;
+        playheadTime = frame;
         smoothness = data.smoothness ?? 1;
         loop = data.loop ?? true;
 

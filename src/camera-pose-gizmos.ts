@@ -13,7 +13,7 @@ import { Element, ElementType } from './element';
 import type { NovelViewGroup } from './novel-view-groups';
 import { vertexShader, fragmentShader } from './shaders/debug-shader';
 
-type GizmoPose = { position: Vec3, target: Vec3, up?: Vec3 };
+type GizmoPose = { position: Vec3; target: Vec3; up?: Vec3 };
 
 // temp vectors for frustum geometry calculation (module-scope to avoid allocations)
 const tmpForward = new Vec3();
@@ -106,14 +106,14 @@ class CameraPoseGizmos extends Element {
         this.entity?.destroy();
     }
 
-    private invokeIfRegistered(name: string) {
+    private invokeIfRegistered<T = unknown>(name: string): T | null {
         const { events } = this.scene;
-        return events.functions.has(name) ? events.invoke(name) : null;
+        return events.functions.has(name) ? events.invoke<T>(name) : null;
     }
 
     private novelViewGroups(): NovelViewGroup[] {
-        const groups: NovelViewGroup[] = this.invokeIfRegistered('novelView.groups') ?? [];
-        return groups.filter(group => group.visible);
+        const groups: NovelViewGroup[] = this.invokeIfRegistered<NovelViewGroup[]>('novelView.groups') ?? [];
+        return groups.filter((group) => group.visible);
     }
 
     // timeline cameras are hidden while a novel-view group is being edited
@@ -124,7 +124,9 @@ class CameraPoseGizmos extends Element {
     onPreRender() {
         const { scene } = this;
         const novelViewRendering = !!this.invokeIfRegistered('novelView.rendering');
-        const visible = !novelViewRendering && scene.camera.renderOverlays &&
+        const visible =
+            !novelViewRendering &&
+            scene.camera.renderOverlays &&
             (this.showTimelinePoses() || this.novelViewGroups().length > 0);
 
         if (visible && this.dirty) {
@@ -141,7 +143,7 @@ class CameraPoseGizmos extends Element {
     private rebuildMesh() {
         // timeline cameras are cyan, novel-view groups orange, and the group
         // being edited yellow
-        const batches: { poses: GizmoPose[], color: number[] }[] = [];
+        const batches: { poses: readonly GizmoPose[]; color: number[] }[] = [];
         if (this.showTimelinePoses()) {
             batches.push({ poses: this.scene.events.invoke('camera.poses') ?? [], color: [0, 255, 255] });
         }
@@ -150,7 +152,7 @@ class CameraPoseGizmos extends Element {
             batches.push({ poses: group.poses, color: group === editing ? [255, 220, 0] : [255, 128, 0] });
         }
 
-        const poses = batches.flatMap(batch => batch.poses);
+        const poses = batches.flatMap((batch) => batch.poses);
         if (poses.length === 0) {
             this.mesh.primitive[0].count = 0;
             return;

@@ -1,11 +1,80 @@
-import { BooleanInput, Button, ColorPicker, Container, Element, Label, SelectInput, SliderInput, TextAreaInput, TextInput } from '@playcanvas/pcui';
+import {
+    BooleanInput,
+    Button,
+    ColorPicker,
+    Container,
+    Element,
+    Label,
+    SelectInput,
+    SliderInput,
+    TextAreaInput,
+    TextInput
+} from '@playcanvas/pcui';
 
-import { Pose } from '../camera-poses';
-import { Events } from '../events';
+import type { Pose } from '../camera-poses';
+import type { Events } from '../events';
+import type { PublishLimits, PublishSettings, UserStatus } from '../publish';
+import type { AnimTrack, ExperienceSettings } from '../splat-serialize';
+import { defaultPostEffectSettings } from '../splat-serialize';
+
 import { i18n } from './localization';
-import { PublishSettings, UserStatus } from '../publish';
-import { AnimTrack, ExperienceSettings, defaultPostEffectSettings } from '../splat-serialize';
 import sceneExport from './svg/export.svg';
+
+// Scenes with at least this many splats are published with LODs. The publish
+// server decides from the uploaded file; this sends the same choice.
+const MIN_LOD_SPLATS = 1_000_000;
+
+// locale-aware unit formatting, e.g. "10 GB" / "10,5 GB", "45 min" / "45 Min."
+const formatUnit = (value: number, unit: string, maximumFractionDigits = 0) => {
+    return new Intl.NumberFormat(i18n.locale, {
+        style: 'unit',
+        unit,
+        unitDisplay: 'short',
+        maximumFractionDigits
+    }).format(value);
+};
+
+const formatGigabytes = (bytes: number) => formatUnit(bytes / (1024 * 1024 * 1024), 'gigabyte', 1);
+
+// e.g. "6 hr 12 min" / "6 Std., 12 Min."
+const formatTimeUntil = (time: string) => {
+    const minutes = Math.max(1, Math.ceil((Date.parse(time) - Date.now()) / 60000));
+    const hours = Math.floor(minutes / 60);
+    const remainder = minutes % 60;
+    const parts = [
+        ...(hours > 0 ? [formatUnit(hours, 'hour')] : []),
+        ...(hours === 0 || remainder > 0 ? [formatUnit(hours === 0 ? minutes : remainder, 'minute')] : [])
+    ];
+    return new Intl.ListFormat(i18n.locale, { type: 'unit', style: 'narrow' }).format(parts);
+};
+
+// which limit, if any, the server would refuse a new upload for right now
+const getPublishBlock = (limits: PublishLimits | null) => {
+    const allowance = limits?.publishAllowance;
+    if (allowance && allowance.usedBytes >= allowance.limitBytes) {
+        return { allowance };
+    }
+    const processing = limits?.processing;
+    if (processing && processing.count >= processing.limit) {
+        return { processing };
+    }
+    return null;
+};
+
+// the reason, in the current language; built when shown so the time is current
+const getPublishBlockedMessage = (limits: PublishLimits | null) => {
+    const block = getPublishBlock(limits);
+    if (block?.allowance) {
+        return i18n.t('popup.publish.allowance-used', {
+            limit: formatGigabytes(block.allowance.limitBytes),
+            time: formatTimeUntil(block.allowance.resetsAt)
+        });
+    }
+    if (block?.processing) {
+        return i18n.t('popup.publish.too-many-processing', { scenes: i18n.formatInteger(block.processing.count) });
+    }
+    return '';
+};
 
 const createSvg = (svgString: string, args = {}) => {
     const decodedStr = decodeURIComponent(svgString.substring('data:image/svg+xml,'.length));
@@ -130,14 +199,13 @@ class PublishSettingsDialog extends Container {
         colorRow.append(colorLabel);
         colorRow.append(colorPicker);
 
-        // generate LODs
-
-        const generateLodsLabel = new Label({ class: 'label' });
-        i18n.bindText(generateLodsLabel, 'popup.publish.generate-lods');
-        const generateLodsToggle = new BooleanInput({ class: 'boolean', type: 'toggle', value: false });
-        const generateLodsRow = new Container({ class: 'row' });
-        generateLodsRow.append(generateLodsLabel);
-        generateLodsRow.append(generateLodsToggle);
+        // shown when the server would refuse a new upload (daily allowance used, too many processing)
+        const publishBlockedMessage = new Label({ class: 'publish-blocked-message', hidden: true });
+        let publishLimits: PublishLimits | null = null;
+        const updatePublishBlockedMessage = () => {
+            publishBlockedMessage.text = getPublishBlockedMessage(publishLimits);
+        };
+        i18n.onChange(updatePublishBlockedMessage, publishBlockedMessage);
 
         // fov
 
@@ -166,7 +234,7 @@ class PublishSettingsDialog extends Container {
         content.append(fovRow);
         content.append(animationRow);
         content.append(loopRow);
-        content.append(generateLodsRow);
+        content.append(publishBlockedMessage);
 
         // footer
 
@@ -214,6 +282,7 @@ class PublishSettingsDialog extends Container {
         };
 
         let hasPosesState = false;
+        let generateLods = false;
 
         const updateLayout = () => {
             const isNew = overwriteSelect.value === '0';
@@ -228,9 +297,6 @@ class PublishSettingsDialog extends Container {
             animationRow.hidden = !isNew;
             overrideModelRow.hidden = isNew;
             overrideAnimationRow.hidden = isNew;
-            // generateLods only matters when a model is uploaded — hide when republishing animation-only
-            generateLodsRow.hidden = !isNew && !modelOn;
-
             if (isNew) {
                 animationToggle.enabled = hasPosesState;
                 loopRow.hidden = false;
@@ -241,8 +307,13 @@ class PublishSettingsDialog extends Container {
                 loopSelect.enabled = animOn && hasPosesState;
             }
 
-            // disable publish when existing scene with no overrides selected
-            okButton.disabled = !isNew && !modelOn && !animOn;
+            // uploading a model is what the limits apply to; an animation-only update is always allowed
+            const uploadsModel = isNew || modelOn;
+            const publishBlocked = !!getPublishBlock(publishLimits);
+            publishBlockedMessage.hidden = !uploadsModel || !publishBlocked;
+
+            // disable publish when existing scene with no overrides selected, or the upload would be refused
+            okButton.disabled = (!isNew && !modelOn && !animOn) || (uploadsModel && publishBlocked);
         };
 
         overwriteSelect.on('change', updateLayout);
@@ -258,28 +329,16 @@ class PublishSettingsDialog extends Container {
             const filename = splats[0].filename;
             const dot = splats[0].filename.lastIndexOf('.');
             const bgClr = events.invoke('bgClr');
-            const totalSplats = splats.reduce((sum: number, s: any) => sum + (s.numSplats ?? 0), 0);
+            const totalSplats = splats.reduce((sum: number, s) => sum + (s.numSplats ?? 0), 0);
+            // numSplats is the live count (deleted splats are already excluded)
+            generateLods = totalSplats >= MIN_LOD_SPLATS;
 
-            // union scene bounds to decide LOD default for large scenes
-            const sceneMin = [Infinity, Infinity, Infinity];
-            const sceneMax = [-Infinity, -Infinity, -Infinity];
-            for (const s of splats) {
-                const bound = s.worldBound;
-                if (!bound) continue;
-                const { center, halfExtents } = bound;
-                const c = [center.x, center.y, center.z];
-                const h = [halfExtents.x, halfExtents.y, halfExtents.z];
-                for (let i = 0; i < 3; i++) {
-                    sceneMin[i] = Math.min(sceneMin[i], c[i] - h[i]);
-                    sceneMax[i] = Math.max(sceneMax[i], c[i] + h[i]);
+            overwriteSelect.options = [
+                {
+                    v: '0',
+                    t: i18n.t('popup.publish.new-scene')
                 }
-            }
-            const largeAxes = [0, 1, 2].filter(i => sceneMax[i] - sceneMin[i] > 16).length;
-            const isLargeScene = largeAxes >= 2;
-
-            overwriteSelect.options = [{
-                v: '0', t: i18n.t('popup.publish.new-scene')
-            }].concat(overwriteList.map((s, i) => ({ v: (i + 1).toString(), t: s })));
+            ].concat(overwriteList.map((s, i) => ({ v: (i + 1).toString(), t: s })));
 
             overwriteSelect.value = '0';
             titleInput.value = filename.slice(0, dot > 0 ? dot : undefined);
@@ -290,7 +349,6 @@ class PublishSettingsDialog extends Container {
             loopSelect.value = events.invoke('timeline.loop') ? 'repeat' : 'none';
             colorPicker.value = [bgClr.r, bgClr.g, bgClr.b];
             fovSlider.value = events.invoke('camera.fov');
-            generateLodsToggle.value = totalSplats >= 1_000_000 && isLargeScene;
 
             updateLayout();
         };
@@ -304,14 +362,17 @@ class PublishSettingsDialog extends Container {
 
             // get poses
             const orderedPoses = (events.invoke('camera.poses') as Pose[])
-            .slice()
-            .filter(p => p.frame >= 0 && p.frame < frames)
-            .sort((a, b) => a.frame - b.frame);
+                .slice()
+                .filter((p) => p.frame >= 0 && p.frame < frames)
+                .sort((a, b) => a.frame - b.frame);
 
             // overwrite options
             const overwriteList = userStatus.scenes.map((s) => {
                 return `${s.hash} - ${s.title}`;
             });
+
+            publishLimits = userStatus.limits;
+            updatePublishBlockedMessage();
 
             // reset UI
             reset(orderedPoses.length > 0, overwriteList);
@@ -327,7 +388,9 @@ class PublishSettingsDialog extends Container {
 
                 onOK = () => {
                     const isNew = overwriteSelect.value === '0';
-                    const selectedScene = !isNew ? userStatus.scenes[parseInt(overwriteSelect.value, 10) - 1] : null;
+                    const selectedScene = !isNew
+                        ? userStatus.scenes[parseInt(overwriteSelect.value as string, 10) - 1]
+                        : null;
 
                     // extract camera animation
                     const includeAnimation = isNew ? animationToggle.value : overrideAnimationToggle.value;
@@ -367,13 +430,18 @@ class PublishSettingsDialog extends Container {
                     const pose = events.invoke('camera.getPose');
                     const p = pose?.position;
                     const t = pose?.target;
-                    const cameras = (p && t) ? [{
-                        initial: {
-                            position: [p.x, p.y, p.z] as [number, number, number],
-                            target: [t.x, t.y, t.z] as [number, number, number],
-                            fov
-                        }
-                    }] : [];
+                    const cameras =
+                        p && t
+                            ? [
+                                  {
+                                      initial: {
+                                          position: [p.x, p.y, p.z] as [number, number, number],
+                                          target: [t.x, t.y, t.z] as [number, number, number],
+                                          fov
+                                      }
+                                  }
+                              ]
+                            : [];
 
                     const experienceSettings: ExperienceSettings = {
                         version: 2,
@@ -387,8 +455,8 @@ class PublishSettingsDialog extends Container {
                         startMode: includeAnimation ? 'animTrack' : 'default'
                     };
 
+                    // the scene's own SH bands are published
                     const serializeSettings = {
-                        maxSHBands: 3,
                         minOpacity: 1 / 255,
                         removeInvalid: true
                     };
@@ -403,7 +471,7 @@ class PublishSettingsDialog extends Container {
                         overwriteHash: selectedScene?.hash,
                         overrideModel: isNew || overrideModelToggle.value,
                         overrideAnimation: !isNew && overrideAnimationToggle.value,
-                        generateLods: generateLodsToggle.value
+                        generateLods
                     });
                 };
             }).finally(() => {

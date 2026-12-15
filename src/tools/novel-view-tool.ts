@@ -1,9 +1,10 @@
 import { BooleanInput, Button, Container, Label, NumericInput, SelectInput } from '@playcanvas/pcui';
 
-import { Events } from '../events';
-import { generateNovelViews, GridOrder, NovelViewPanelState, NovelViewType } from '../novel-view';
+import type { Events } from '../events';
+import type { GridOrder, NovelViewPanelState, NovelViewType } from '../novel-view';
+import { generateNovelViews } from '../novel-view';
 import type { NovelViewGroup } from '../novel-view-groups';
-import { Scene } from '../scene';
+import type { Scene } from '../scene';
 import { i18n } from '../ui/localization';
 import arrowSvg from '../ui/svg/arrow.svg';
 import collapseSvg from '../ui/svg/collapse.svg';
@@ -13,9 +14,10 @@ const isRenderable = (group: NovelViewGroup) => {
     const { settings, poses } = group;
     const { type } = settings;
     const lineValid = type !== 'line' || settings.startX !== settings.endX || settings.startZ !== settings.endZ;
-    const ovalValid = type !== 'oval' || settings.radiusX > 0 && settings.radiusZ > 0;
-    const gridValid = type !== 'grid' ||
-        (settings.columns === 1 || settings.width > 0) && (settings.rows === 1 || settings.length > 0);
+    const ovalValid = type !== 'oval' || (settings.radiusX > 0 && settings.radiusZ > 0);
+    const gridValid =
+        type !== 'grid' ||
+        ((settings.columns === 1 || settings.width > 0) && (settings.rows === 1 || settings.length > 0));
     return poses.length > 0 && poses.length <= 10000 && lineValid && ovalValid && gridValid;
 };
 
@@ -43,7 +45,7 @@ class NovelViewTool {
             class: ['novel-view-panel', 'blocks-shortcuts'],
             hidden: true
         });
-        panel.dom.addEventListener('pointerdown', event => event.stopPropagation());
+        panel.dom.addEventListener('pointerdown', (event) => event.stopPropagation());
 
         const header = new Container({ class: 'novel-view-header' });
         const title = new Label({ class: 'novel-view-title' });
@@ -67,9 +69,14 @@ class NovelViewTool {
             return container;
         };
 
-        const numberInput = (value: number, min: number, max: number, precision = 2) => new NumericInput({
-            class: 'novel-view-input', value, min, max, precision
-        });
+        const numberInput = (value: number, min: number, max: number, precision = 2) =>
+            new NumericInput({
+                class: 'novel-view-input',
+                value,
+                min,
+                max,
+                precision
+            });
 
         const countInput = numberInput(10, 1, 10000, 0);
         const offsetXInput = numberInput(0, -100000, 100000);
@@ -147,7 +154,7 @@ class NovelViewTool {
         });
         expandButton.dom.appendChild(createSvg(arrowSvg));
         expandButton.dom.setAttribute('aria-label', i18n.t('novel-view.expand'));
-        expandButton.dom.addEventListener('pointerdown', event => event.stopPropagation());
+        expandButton.dom.addEventListener('pointerdown', (event) => event.stopPropagation());
         canvasContainer.append(expandButton);
 
         const setCollapsed = (value: boolean) => {
@@ -166,7 +173,11 @@ class NovelViewTool {
         const regenerate = (changedInput?: NumericInput) => {
             if (!active || loading || !group) return;
             const settings = group.settings;
-            if (!syncingAspect && lockAspectInput.value && (changedInput === radiusXInput || changedInput === radiusZInput)) {
+            if (
+                !syncingAspect &&
+                lockAspectInput.value &&
+                (changedInput === radiusXInput || changedInput === radiusZInput)
+            ) {
                 syncingAspect = true;
                 if (changedInput === radiusXInput) radiusZInput.value = radiusXInput.value;
                 if (changedInput === radiusZInput) radiusXInput.value = radiusZInput.value;
@@ -193,8 +204,21 @@ class NovelViewTool {
             scene.forceRender = true;
         };
 
-        [countInput, offsetXInput, heightInput, offsetZInput, yawInput, pitchInput, fovInput, radiusXInput, radiusZInput,
-            widthInput, lengthInput, columnsInput, rowsInput].forEach((input) => {
+        [
+            countInput,
+            offsetXInput,
+            heightInput,
+            offsetZInput,
+            yawInput,
+            pitchInput,
+            fovInput,
+            radiusXInput,
+            radiusZInput,
+            widthInput,
+            lengthInput,
+            columnsInput,
+            rowsInput
+        ].forEach((input) => {
             input.on('change', () => regenerate(input));
         });
 
@@ -241,27 +265,32 @@ class NovelViewTool {
         renderButton.on('click', () => {
             if (group) {
                 const job = toJob(group);
-                runExport(imageSettings => events.invoke('render.novelViews', job, imageSettings));
+                runExport((imageSettings) => events.invoke('render.novelViews', job, imageSettings));
             }
         });
 
         // export the cameras of every visible group to one file
         events.on('novelView.exportAll', async () => {
             if (rendering) return;
-            const targets = (events.invoke('novelView.groups') as NovelViewGroup[]).filter(g => g.visible);
-            const invalid = targets.filter(g => !isRenderable(g));
+            const targets = (events.invoke('novelView.groups') as NovelViewGroup[]).filter((g) => g.visible);
+            const invalid = targets.filter((g) => !isRenderable(g));
             if (targets.length === 0 || invalid.length > 0) {
                 await events.invoke('showPopup', {
                     type: 'error',
                     header: i18n.t('popup.error'),
-                    message: targets.length === 0 ?
-                        i18n.t('novel-view.nothing-to-export') :
-                        i18n.t('novel-view.invalid-groups', { names: invalid.map(g => `'${g.name}'`).join(', ') })
+                    message:
+                        targets.length === 0
+                            ? i18n.t('novel-view.nothing-to-export')
+                            : i18n.t('novel-view.invalid-groups', {
+                                  names: invalid.map((g) => `'${g.name}'`).join(', ')
+                              })
                 });
                 return;
             }
             const jobs = targets.map(toJob);
-            await runExport(imageSettings => events.invoke('render.novelViewCameras', jobs, imageSettings), { camerasOnly: true });
+            await runExport((imageSettings) => events.invoke('render.novelViewCameras', jobs, imageSettings), {
+                camerasOnly: true
+            });
         });
 
         exitButton.on('click', () => events.fire('tool.deactivate'));
@@ -309,7 +338,7 @@ class NovelViewTool {
 
         // default names count up per base name: "Line 1", "Line 2", ...
         const uniqueName = (base: string) => {
-            const names = new Set((events.invoke('novelView.groups') as NovelViewGroup[]).map(g => g.name));
+            const names = new Set((events.invoke('novelView.groups') as NovelViewGroup[]).map((g) => g.name));
             let index = 1;
             while (names.has(`${base} ${index}`)) index++;
             return `${base} ${index}`;

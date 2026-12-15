@@ -1,11 +1,14 @@
-import { BooleanInput, Container, Label, SelectInput, SliderInput } from '@playcanvas/pcui';
+import { BooleanInput, Button, Container, Label, SliderInput } from '@playcanvas/pcui';
 
-import { Events } from '../events';
+import type { Events } from '../events';
 import type { GridPlane } from '../infinite-grid';
-import { ShortcutManager } from '../shortcut-manager';
+import type { ShortcutManager } from '../shortcut-manager';
+
 import { i18n } from './localization';
-import shownSvg from './svg/shown.svg';
-import { Tooltips } from './tooltips';
+import closeSvg from './svg/close.svg';
+import overlaysSvg from './svg/overlays.svg';
+import resetSvg from './svg/reset.svg';
+import type { Tooltips } from './tooltips';
 
 const createSvg = (svgString: string) => {
     const decodedStr = decodeURIComponent(svgString.substring('data:image/svg+xml,'.length));
@@ -14,11 +17,11 @@ const createSvg = (svgString: string) => {
 
 // viewport state: overlays, helpers and diagnostics the user flips while
 // working, as opposed to the preferences that live in the settings panel
-class ViewOptionsPanel extends Container {
+class OverlaysPanel extends Container {
     constructor(events: Events, tooltips: Tooltips, args = {}) {
         args = {
             ...args,
-            id: 'view-options-panel',
+            id: 'overlays-panel',
             class: ['panel', 'options-panel'],
             hidden: true
         };
@@ -40,15 +43,45 @@ class ViewOptionsPanel extends Container {
         const icon = new Label({
             class: 'panel-header-icon'
         });
-        icon.dom.appendChild(createSvg(shownSvg));
+        icon.dom.appendChild(createSvg(overlaysSvg));
 
         const label = new Label({
             class: 'panel-header-label'
         });
-        i18n.bindText(label, 'panel.view');
+        i18n.bindText(label, 'panel.overlays');
+
+        const resetButton = new Container({
+            class: ['panel-header-button', 'panel-header-reset-button']
+        });
+        resetButton.dom.appendChild(createSvg(resetSvg));
+        resetButton.dom.setAttribute('role', 'button');
+        resetButton.dom.setAttribute('tabindex', '0');
+        i18n.onChange(() => resetButton.dom.setAttribute('aria-label', i18n.t('panel.settings.reset')), resetButton);
+        resetButton.dom.addEventListener('keydown', (event: KeyboardEvent) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                resetButton.dom.click();
+            }
+        });
+
+        const closeButton = new Container({
+            class: 'panel-header-button'
+        });
+        closeButton.dom.appendChild(createSvg(closeSvg));
+        closeButton.dom.setAttribute('role', 'button');
+        closeButton.dom.setAttribute('tabindex', '0');
+        i18n.onChange(() => closeButton.dom.setAttribute('aria-label', i18n.t('panel.close')), closeButton);
+        closeButton.dom.addEventListener('keydown', (event: KeyboardEvent) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                closeButton.dom.click();
+            }
+        });
 
         header.append(icon);
         header.append(label);
+        header.append(resetButton);
+        header.append(closeButton);
 
         // section bars share the panel-header styling, like the scene
         // manager's transform header
@@ -83,7 +116,7 @@ class ViewOptionsPanel extends Container {
         const showGridLabel = new Label({
             class: 'settings-panel-row-label'
         });
-        i18n.bindText(showGridLabel, 'panel.view.grid');
+        i18n.bindText(showGridLabel, 'panel.overlays.grid');
 
         const showGridToggle = new BooleanInput({
             type: 'toggle',
@@ -94,29 +127,51 @@ class ViewOptionsPanel extends Container {
         showGridRow.append(showGridLabel);
         showGridRow.append(showGridToggle);
 
-        // grid plane
+        // grid planes: one toggle per plane, any combination
 
-        const gridPlaneRow = new Container({
-            class: ['settings-panel-row', 'options-panel-row-indent']
+        const gridPlanesRow = new Container({
+            class: ['settings-panel-row', 'options-panel-icon-row', 'options-panel-row-indent']
         });
 
-        const gridPlaneLabel = new Label({
+        const gridPlanesLabel = new Label({
             class: 'settings-panel-row-label'
         });
-        i18n.bindText(gridPlaneLabel, 'panel.view.grid-plane');
+        i18n.bindText(gridPlanesLabel, 'panel.overlays.grid-planes');
 
-        const gridPlaneSelection = new SelectInput({
-            class: 'settings-panel-row-select',
-            defaultValue: 'xz',
-            options: [
-                { v: 'xz', t: 'XZ' },
-                { v: 'xy', t: 'XY' },
-                { v: 'yz', t: 'YZ' }
-            ]
+        const planeButton = (plane: GridPlane) => {
+            const button = new Button({
+                class: 'options-panel-icon-button',
+                text: plane.toUpperCase()
+            });
+            const label = () => `${i18n.t('panel.overlays.grid-planes')}: ${plane.toUpperCase()}`;
+            i18n.onChange(() => button.dom.setAttribute('aria-label', label()), button);
+            tooltips.register(button, label, 'top');
+            button.on('click', () => events.fire('grid.togglePlane', plane));
+            return button;
+        };
+
+        const planeButtons: [GridPlane, Button][] = [
+            ['xz', planeButton('xz')],
+            ['xy', planeButton('xy')],
+            ['yz', planeButton('yz')]
+        ];
+
+        const gridPlanesToggles = new Container({
+            class: 'options-panel-toggle-grid'
         });
+        planeButtons.forEach(([, button]) => gridPlanesToggles.append(button));
+        gridPlanesToggles.append(new Container({ class: 'options-panel-icon-spacer' }));
 
-        gridPlaneRow.append(gridPlaneLabel);
-        gridPlaneRow.append(gridPlaneSelection);
+        gridPlanesRow.append(gridPlanesLabel);
+        gridPlanesRow.append(gridPlanesToggles);
+
+        const syncPlanes = (planes: GridPlane[]) => {
+            planeButtons.forEach(([plane, button]) => {
+                const active = planes.includes(plane);
+                button.class[active ? 'add' : 'remove']('active');
+                button.dom.setAttribute('aria-pressed', String(active));
+            });
+        };
 
         // show bound
 
@@ -127,7 +182,7 @@ class ViewOptionsPanel extends Container {
         const showBoundLabel = new Label({
             class: 'settings-panel-row-label'
         });
-        i18n.bindText(showBoundLabel, 'panel.view.bounding-box');
+        i18n.bindText(showBoundLabel, 'panel.overlays.bounding-box');
 
         const showBoundToggle = new BooleanInput({
             type: 'toggle',
@@ -147,7 +202,7 @@ class ViewOptionsPanel extends Container {
         const showBoundDimensionsLabel = new Label({
             class: 'settings-panel-row-label'
         });
-        i18n.bindText(showBoundDimensionsLabel, 'panel.view.dimensions');
+        i18n.bindText(showBoundDimensionsLabel, 'panel.overlays.dimensions');
 
         const showBoundDimensionsToggle = new BooleanInput({
             type: 'toggle',
@@ -167,7 +222,7 @@ class ViewOptionsPanel extends Container {
         const showCameraPosesLabel = new Label({
             class: 'settings-panel-row-label'
         });
-        i18n.bindText(showCameraPosesLabel, 'panel.view.camera-poses');
+        i18n.bindText(showCameraPosesLabel, 'panel.overlays.camera-poses');
 
         const showCameraPosesToggle = new BooleanInput({
             type: 'toggle',
@@ -187,7 +242,7 @@ class ViewOptionsPanel extends Container {
         const cameraPoseSizeLabel = new Label({
             class: 'settings-panel-row-label'
         });
-        i18n.bindText(cameraPoseSizeLabel, 'panel.view.camera-pose-size');
+        i18n.bindText(cameraPoseSizeLabel, 'panel.overlays.camera-pose-size');
 
         const cameraPoseSizeSlider = new SliderInput({
             class: 'settings-panel-row-slider',
@@ -209,7 +264,7 @@ class ViewOptionsPanel extends Container {
         const showCameraInfoLabel = new Label({
             class: 'settings-panel-row-label'
         });
-        i18n.bindText(showCameraInfoLabel, 'panel.view.camera-info');
+        i18n.bindText(showCameraInfoLabel, 'panel.overlays.camera-info');
 
         const showCameraInfoToggle = new BooleanInput({
             type: 'toggle',
@@ -220,67 +275,25 @@ class ViewOptionsPanel extends Container {
         showCameraInfoRow.append(showCameraInfoLabel);
         showCameraInfoRow.append(showCameraInfoToggle);
 
-        // centers size
+        // rule-of-thirds guide
 
-        const centersSizeRow = new Container({
+        const thirdsRow = new Container({
             class: 'settings-panel-row'
         });
 
-        const centersSizeLabel = new Label({
+        const thirdsLabel = new Label({
             class: 'settings-panel-row-label'
         });
-        i18n.bindText(centersSizeLabel, 'panel.view.center-size');
+        i18n.bindText(thirdsLabel, 'panel.overlays.thirds');
 
-        const centersSizeSlider = new SliderInput({
-            class: 'settings-panel-row-slider',
-            min: 0,
-            max: 10,
-            precision: 1,
-            value: 2
-        });
-
-        centersSizeRow.append(centersSizeLabel);
-        centersSizeRow.append(centersSizeSlider);
-
-        // centers gaussian color
-
-        const centersColorRow = new Container({
-            class: 'settings-panel-row'
-        });
-
-        const centersColorLabel = new Label({
-            class: 'settings-panel-row-label'
-        });
-        i18n.bindText(centersColorLabel, 'panel.view.use-splat-colors');
-
-        const centersColorToggle = new BooleanInput({
+        const thirdsToggle = new BooleanInput({
             type: 'toggle',
             class: 'settings-panel-row-toggle',
             value: false
         });
 
-        centersColorRow.append(centersColorLabel);
-        centersColorRow.append(centersColorToggle);
-
-        // outline selection
-
-        const outlineSelectionRow = new Container({
-            class: 'settings-panel-row'
-        });
-
-        const outlineSelectionLabel = new Label({
-            class: 'settings-panel-row-label'
-        });
-        i18n.bindText(outlineSelectionLabel, 'panel.view.outline-selection');
-
-        const outlineSelectionToggle = new BooleanInput({
-            type: 'toggle',
-            class: 'settings-panel-row-toggle',
-            value: false
-        });
-
-        outlineSelectionRow.append(outlineSelectionLabel);
-        outlineSelectionRow.append(outlineSelectionToggle);
+        thirdsRow.append(thirdsLabel);
+        thirdsRow.append(thirdsToggle);
 
         // frame timings overlay
 
@@ -291,7 +304,7 @@ class ViewOptionsPanel extends Container {
         const perfOverlayLabel = new Label({
             class: 'settings-panel-row-label'
         });
-        i18n.bindText(perfOverlayLabel, 'panel.view.frame-timings');
+        i18n.bindText(perfOverlayLabel, 'panel.overlays.frame-timings');
 
         const perfOverlayToggle = new BooleanInput({
             type: 'toggle',
@@ -302,30 +315,48 @@ class ViewOptionsPanel extends Container {
         perfOverlayRow.append(perfOverlayLabel);
         perfOverlayRow.append(perfOverlayToggle);
 
+        // overdraw heat map
+
+        const overdrawRow = new Container({
+            class: 'settings-panel-row'
+        });
+
+        const overdrawLabel = new Label({
+            class: 'settings-panel-row-label'
+        });
+        i18n.bindText(overdrawLabel, 'panel.overlays.overdraw');
+
+        const overdrawToggle = new BooleanInput({
+            type: 'toggle',
+            class: 'settings-panel-row-toggle',
+            value: false
+        });
+
+        overdrawRow.append(overdrawLabel);
+        overdrawRow.append(overdrawToggle);
+
         rowToggles(showGridRow, showGridToggle);
         rowToggles(showBoundRow, showBoundToggle);
         rowToggles(showBoundDimensionsRow, showBoundDimensionsToggle);
         rowToggles(showCameraPosesRow, showCameraPosesToggle);
         rowToggles(showCameraInfoRow, showCameraInfoToggle);
-        rowToggles(centersColorRow, centersColorToggle);
-        rowToggles(outlineSelectionRow, outlineSelectionToggle);
+        rowToggles(thirdsRow, thirdsToggle);
         rowToggles(perfOverlayRow, perfOverlayToggle);
+        rowToggles(overdrawRow, overdrawToggle);
 
         this.append(header);
-        this.append(sectionHeader('panel.view.section-show'));
+        this.append(sectionHeader('panel.overlays.section-helpers'));
         this.append(showGridRow);
-        this.append(gridPlaneRow);
+        this.append(gridPlanesRow);
         this.append(showBoundRow);
         this.append(showBoundDimensionsRow);
         this.append(showCameraPosesRow);
         this.append(cameraPoseSizeRow);
         this.append(showCameraInfoRow);
-        this.append(sectionHeader('panel.view.section-overlay'));
-        this.append(centersSizeRow);
-        this.append(centersColorRow);
-        this.append(outlineSelectionRow);
-        this.append(sectionHeader('panel.view.section-diagnostics'));
+        this.append(thirdsRow);
+        this.append(sectionHeader('panel.overlays.section-diagnostics'));
         this.append(perfOverlayRow);
+        this.append(overdrawRow);
 
         // the panel is constructed before the editor registers its state, and
         // the notify events only fire on change - so a value initialized from
@@ -333,14 +364,11 @@ class ViewOptionsPanel extends Container {
         // live state whenever the panel opens instead; assigning an unchanged
         // value is a no-op, and a changed one round-trips through the setter
         // idempotently.
-        let syncing = false;
-
         const sync = () => {
-            syncing = true;
             const grid = events.invoke('grid.visible') as boolean;
             showGridToggle.value = grid;
-            gridPlaneRow.enabled = grid;
-            gridPlaneSelection.value = events.invoke('grid.plane');
+            gridPlanesRow.enabled = grid;
+            syncPlanes(events.invoke('grid.planes'));
             const bound = events.invoke('camera.bound') as boolean;
             showBoundToggle.value = bound;
             showBoundDimensionsRow.enabled = bound;
@@ -349,11 +377,9 @@ class ViewOptionsPanel extends Container {
             cameraPoseSizeRow.enabled = showCameraPosesToggle.value;
             cameraPoseSizeSlider.value = events.invoke('camera.poseSize');
             showCameraInfoToggle.value = events.invoke('camera.showInfo');
-            centersSizeSlider.value = events.invoke('camera.splatSize');
-            centersColorToggle.value = events.invoke('view.centersUseGaussianColor');
-            outlineSelectionToggle.value = events.invoke('view.outlineSelection');
+            thirdsToggle.value = events.invoke('view.thirds');
             perfOverlayToggle.value = events.invoke('view.perfOverlay');
-            syncing = false;
+            overdrawToggle.value = events.invoke('view.overdraw');
         };
 
         // handle panel visibility
@@ -364,19 +390,19 @@ class ViewOptionsPanel extends Container {
                     sync();
                 }
                 this.hidden = !visible;
-                events.fire('viewPanel.visible', visible);
+                events.fire('overlaysPanel.visible', visible);
             }
         };
 
-        events.function('viewPanel.visible', () => {
+        events.function('overlaysPanel.visible', () => {
             return !this.hidden;
         });
 
-        events.on('viewPanel.setVisible', (visible: boolean) => {
+        events.on('overlaysPanel.setVisible', (visible: boolean) => {
             setVisible(visible);
         });
 
-        events.on('viewPanel.toggleVisible', () => {
+        events.on('overlaysPanel.toggleVisible', () => {
             setVisible(this.hidden);
         });
 
@@ -386,26 +412,28 @@ class ViewOptionsPanel extends Container {
             }
         });
 
+        resetButton.on('click', () => {
+            events.fire('preferences.reset', 'overlays');
+        });
+
+        closeButton.on('click', () => {
+            setVisible(false);
+        });
+
         // show grid
 
         events.on('grid.visible', (visible: boolean) => {
             showGridToggle.value = visible;
-            gridPlaneRow.enabled = visible;
+            gridPlanesRow.enabled = visible;
         });
 
         showGridToggle.on('change', () => {
             events.fire('grid.setVisible', showGridToggle.value);
         });
 
-        // grid plane
+        // grid planes
 
-        events.on('grid.plane', (plane: GridPlane) => {
-            gridPlaneSelection.value = plane;
-        });
-
-        gridPlaneSelection.on('change', (value: GridPlane) => {
-            events.fire('grid.setPlane', value);
-        });
+        events.on('grid.planes', syncPlanes);
 
         // show bound
 
@@ -457,40 +485,14 @@ class ViewOptionsPanel extends Container {
             events.fire('camera.setShowInfo', showCameraInfoToggle.value);
         });
 
-        // splat size
+        // rule-of-thirds guide
 
-        events.on('camera.splatSize', (value: number) => {
-            centersSizeSlider.value = value;
+        events.on('view.thirds', (visible: boolean) => {
+            thirdsToggle.value = visible;
         });
 
-        centersSizeSlider.on('change', (value: number) => {
-            events.fire('camera.setSplatSize', value);
-            // only a user drag should force the centers overlay on - a stale
-            // slider being synced on panel open must not switch modes
-            if (!syncing) {
-                events.fire('camera.setOverlay', true);
-                events.fire('camera.setMode', 'centers');
-            }
-        });
-
-        // centers gaussian color
-
-        events.on('view.centersUseGaussianColor', (value: boolean) => {
-            centersColorToggle.value = value;
-        });
-
-        centersColorToggle.on('change', (value: boolean) => {
-            events.fire('view.setCentersUseGaussianColor', value);
-        });
-
-        // outline selection
-
-        events.on('view.outlineSelection', (value: boolean) => {
-            outlineSelectionToggle.value = value;
-        });
-
-        outlineSelectionToggle.on('change', (value: boolean) => {
-            events.fire('view.setOutlineSelection', value);
+        thirdsToggle.on('change', (value: boolean) => {
+            events.fire('view.setThirds', value);
         });
 
         // frame timings overlay
@@ -503,13 +505,33 @@ class ViewOptionsPanel extends Container {
             events.fire('view.setPerfOverlay', value);
         });
 
+        // overdraw heat map
+
+        events.on('view.overdraw', (value: boolean) => {
+            overdrawToggle.value = value;
+        });
+
+        overdrawToggle.on('change', (value: boolean) => {
+            events.fire('view.setOverdraw', value);
+        });
+
         // tooltips
         const shortcutManager: ShortcutManager = events.invoke('shortcutManager');
         const shortcut = shortcutManager.formatShortcut('grid.toggleVisible');
-        tooltips.register(showGridLabel, () => i18n.formatTooltipWithShortcut(i18n.t('panel.view.grid'), shortcut), 'left');
+        tooltips.register(
+            showGridLabel,
+            () => i18n.formatTooltipWithShortcut(i18n.t('panel.overlays.grid'), shortcut),
+            'left'
+        );
         const cameraInfoShortcut = shortcutManager.formatShortcut('camera.toggleShowInfo');
-        tooltips.register(showCameraInfoLabel, () => i18n.formatTooltipWithShortcut(i18n.t('panel.view.camera-info'), cameraInfoShortcut), 'left');
+        tooltips.register(
+            showCameraInfoLabel,
+            () => i18n.formatTooltipWithShortcut(i18n.t('panel.overlays.camera-info'), cameraInfoShortcut),
+            'left'
+        );
+        tooltips.register(resetButton, () => i18n.t('panel.settings.reset'), 'left');
+        tooltips.register(closeButton, () => i18n.t('panel.close'), 'left');
     }
 }
 
-export { ViewOptionsPanel };
+export { OverlaysPanel };

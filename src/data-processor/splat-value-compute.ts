@@ -1,3 +1,4 @@
+import type { Compute, GraphicsDevice } from 'playcanvas';
 import {
     SAMPLETYPE_FLOAT,
     SAMPLETYPE_UINT,
@@ -8,22 +9,19 @@ import {
     UNIFORMTYPE_MAT4,
     UNIFORMTYPE_UINT,
     UNIFORMTYPE_VEC3,
-    UNIFORMTYPE_VEC4,
     BindStorageBufferFormat,
     BindTextureFormat,
-    Compute,
-    GraphicsDevice,
     Mat4,
     UniformBufferFormat,
     UniformFormat,
     Vec3
 } from 'playcanvas';
 
-import { Splat } from '../splat';
+import type { Splat } from '../splat';
 
 const identity = new Mat4();
 const zeroVec3 = new Vec3();
-const SH_NUM_COEFFS = [0, 3, 8, 15];
+const SH_NUM_COEFFS = [0, 3, 8, 15, 24];
 
 type SplatValueOptions = {
     entityMatrix?: Mat4;
@@ -31,26 +29,29 @@ type SplatValueOptions = {
     viewProjection?: Mat4;
     cameraPos?: Vec3;
     onScreenOnly?: boolean;
+    logBins?: boolean;
 };
 
-const createSplatValueUniformFormat = (device: GraphicsDevice) => new UniformBufferFormat(device, [
-    new UniformFormat('sourceWidth', UNIFORMTYPE_UINT),
-    new UniformFormat('numSplats', UNIFORMTYPE_UINT),
-    new UniformFormat('propMode', UNIFORMTYPE_INT),
-    new UniformFormat('onScreenOnly', UNIFORMTYPE_UINT),
-    new UniformFormat('entityMatrix', UNIFORMTYPE_MAT4),
-    new UniformFormat('viewMatrix', UNIFORMTYPE_MAT4),
-    new UniformFormat('viewProjection', UNIFORMTYPE_MAT4),
-    new UniformFormat('cameraWorldPos', UNIFORMTYPE_VEC3),
-    new UniformFormat('shNumCoeffs', UNIFORMTYPE_INT),
-    new UniformFormat('minValue', UNIFORMTYPE_FLOAT),
-    new UniformFormat('maxValue', UNIFORMTYPE_FLOAT),
-    new UniformFormat('numBins', UNIFORMTYPE_INT),
-    new UniformFormat('rangeStart', UNIFORMTYPE_INT),
-    new UniformFormat('rangeEnd', UNIFORMTYPE_INT),
-    new UniformFormat('colorMatchIndex', UNIFORMTYPE_UINT),
-    new UniformFormat('colorMatchThreshold', UNIFORMTYPE_FLOAT)
-]);
+const createSplatValueUniformFormat = (device: GraphicsDevice) =>
+    new UniformBufferFormat(device, [
+        new UniformFormat('sourceWidth', UNIFORMTYPE_UINT),
+        new UniformFormat('numSplats', UNIFORMTYPE_UINT),
+        new UniformFormat('propMode', UNIFORMTYPE_INT),
+        new UniformFormat('onScreenOnly', UNIFORMTYPE_UINT),
+        new UniformFormat('logBins', UNIFORMTYPE_UINT),
+        new UniformFormat('entityMatrix', UNIFORMTYPE_MAT4),
+        new UniformFormat('viewMatrix', UNIFORMTYPE_MAT4),
+        new UniformFormat('viewProjection', UNIFORMTYPE_MAT4),
+        new UniformFormat('cameraWorldPos', UNIFORMTYPE_VEC3),
+        new UniformFormat('shNumCoeffs', UNIFORMTYPE_INT),
+        new UniformFormat('minValue', UNIFORMTYPE_FLOAT),
+        new UniformFormat('maxValue', UNIFORMTYPE_FLOAT),
+        new UniformFormat('numBins', UNIFORMTYPE_INT),
+        new UniformFormat('rangeStart', UNIFORMTYPE_INT),
+        new UniformFormat('rangeEnd', UNIFORMTYPE_INT),
+        new UniformFormat('colorMatchIndex', UNIFORMTYPE_UINT),
+        new UniformFormat('colorMatchThreshold', UNIFORMTYPE_FLOAT)
+    ]);
 
 const createSplatValueTextureFormats = (bands: number) => {
     // order must match the declarations in computeSplatValueWGSL
@@ -64,13 +65,19 @@ const createSplatValueTextureFormats = (bands: number) => {
         new BindTextureFormat('transformPalette', SHADERSTAGE_COMPUTE, undefined, SAMPLETYPE_UNFILTERABLE_FLOAT, false),
         new BindTextureFormat('colorPalette', SHADERSTAGE_COMPUTE, undefined, SAMPLETYPE_UNFILTERABLE_FLOAT, false)
     ];
-    const uintTexture = (name: string) => new BindTextureFormat(name, SHADERSTAGE_COMPUTE, undefined, SAMPLETYPE_UINT, false);
+    const uintTexture = (name: string) =>
+        new BindTextureFormat(name, SHADERSTAGE_COMPUTE, undefined, SAMPLETYPE_UINT, false);
     if (bands > 0) formats.push(uintTexture('splatSH_1to3'));
     if (bands > 1) {
         formats.push(uintTexture('splatSH_4to7'));
         formats.push(uintTexture('splatSH_8to11'));
     }
     if (bands > 2) formats.push(uintTexture('splatSH_12to15'));
+    if (bands > 3) {
+        formats.push(uintTexture('splatSH_16to19'));
+        formats.push(uintTexture('splatSH_20to23'));
+        formats.push(uintTexture('splatSH_24'));
+    }
     return formats;
 };
 
@@ -107,12 +114,18 @@ const setSplatValueParameters = (
         compute.setParameter('splatSH_8to11', resource.getTexture('splatSH_8to11'));
     }
     if (bands > 2) compute.setParameter('splatSH_12to15', resource.getTexture('splatSH_12to15'));
+    if (bands > 3) {
+        compute.setParameter('splatSH_16to19', resource.getTexture('splatSH_16to19'));
+        compute.setParameter('splatSH_20to23', resource.getTexture('splatSH_20to23'));
+        compute.setParameter('splatSH_24', resource.getTexture('splatSH_24'));
+    }
 
     compute.setParameter('sourceWidth', transformA.width);
     // the iteration domain is instances, not static rows
     compute.setParameter('numSplats', splat.instances.count);
     compute.setParameter('propMode', mode);
     compute.setParameter('onScreenOnly', options?.onScreenOnly ? 1 : 0);
+    compute.setParameter('logBins', options?.logBins ? 1 : 0);
     compute.setParameter('entityMatrix', entityMatrix.data);
     compute.setParameter('viewMatrix', viewMatrix.data);
     compute.setParameter('viewProjection', viewProjection.data);
@@ -127,9 +140,5 @@ const setSplatValueParameters = (
     compute.setParameter('colorMatchThreshold', 0);
 };
 
-export {
-    createSplatValueTextureFormats,
-    createSplatValueUniformFormat,
-    setSplatValueParameters
-};
+export { createSplatValueTextureFormats, createSplatValueUniformFormat, setSplatValueParameters };
 export type { SplatValueOptions };

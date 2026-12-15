@@ -1,16 +1,53 @@
-import { Color, Mat4, Quat, Texture, Vec3 } from 'playcanvas';
+import type { Mat4 } from 'playcanvas';
+import { Color, Quat, Texture, Vec3 } from 'playcanvas';
 
-import { createGradeTerms, gradeTerms, type GradeParams } from './color-grade';
-import { EditHistory } from './edit-history';
-import { selectedRanges, SelectAllOp, SelectNoneOp, SelectInvertOp, SelectOp, HideSelectionOp, UnhideAllOp, RemoveInstancesOp, RestoreMissingInstancesOp, MultiOp, AddSplatOp, SetLocalFrameOp, SplatsColorOp } from './edit-ops';
-import { Element, ElementType } from './element';
-import { Events } from './events';
+import type { CameraFrame } from './camera';
+import type { GradeParams } from './color-grade';
+import type { CommandContext } from './command-queue';
+import type { IntersectOptions } from './data-processor/intersect';
+import type { EditHistory } from './edit-history';
+import { SelectOp, SetLocalFrameOp } from './edit-ops';
+import { intersectSelect, PUBLIC_OP } from './editor-api';
+import type { EditorAPI, ScreenRect } from './editor-api';
+import { EditorError } from './editor-command';
+import type { AntiAliasMode } from './editor-splat-resource';
+import type { Element } from './element';
+import { ElementType } from './element';
+import type { Events } from './events';
 import type { GridPlane } from './infinite-grid';
-import { Scene } from './scene';
-import { Splat } from './splat';
+import { defaultLens } from './lens';
+import type { LensSettings } from './lens';
+import type { Scene } from './scene';
+import { runSelectionGesture } from './selection-gesture';
+import { packRegion, emptyRegion, rectRegion } from './selection-rectangle';
+import type { Splat } from './splat';
+import { VIEW_MODES } from './view-mode';
+import type { ViewMode } from './view-mode';
+
+// view settings as stored in documents: the four colours, and the camera's
+// settings (tone mapping and the lens; the field of view is saved with the
+// camera). How the editor navigates and the viewport's speed trade-offs are
+// the user's preferences; older documents also carry some of those (SH bands,
+// fly speed, overlays...), and loading ignores them
+type ViewSettings = {
+    bgColor: number[];
+    selectedColor?: number[];
+    unselectedColor?: number[];
+    lockedColor?: number[];
+    // true once the unselected colour's alpha is the unselected markers'
+    // opacity. Before that v3 ignored it, and documents carry the old 0.5
+    // default, so they load it as 1 and keep looking as they did
+    unselectedAlphaOpacity?: boolean;
+    // documents before it have none: the editor's default
+    toneMapping?: string;
+    // documents before the setting have none: 'auto'
+    antiAlias?: AntiAliasMode;
+    // the reference renders' lens; documents before it have the defaults
+    lens?: Partial<LensSettings>;
+};
 
 // register for editor and scene events
-const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: Scene) => {
+const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: Scene, api: EditorAPI) => {
     const vec = new Vec3();
     const vec2 = new Vec3();
 
@@ -54,20 +91,76 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
         }
     });
 
+    // antialiasing compensation (see AntiAliasMode). Scene state, saved with
+    // the document rather than as a preference: whether splats were trained
+    // with antialiasing belongs to the capture. A new scene starts 'on', as
+    // supersplat-viewer renders by default
+
+    let antiAlias: AntiAliasMode = 'on';
+
+    const setAntiAlias = (value: AntiAliasMode) => {
+        if (value !== antiAlias) {
+            antiAlias = value;
+            events.fire('view.antiAlias', value);
+        }
+    };
+
+    events.function('view.antiAlias', () => {
+        return antiAlias;
+    });
+
+    events.on('view.setAntiAlias', (value: AntiAliasMode) => {
+        setAntiAlias(value);
+    });
+
+    // the document's view settings aren't edits, so they count as unsaved
+    // against the values last saved or loaded (savedView) rather than through
+    // the edit history. Set at the end of registration, once they hold their
+    // starting values
+    let savedView = '';
+    const viewSnapshot = () => JSON.stringify(events.invoke('docSerialize.view'));
+
     events.function('scene.dirty', () => {
-        return editHistory.cursor !== lastExportCursor || !!events.invoke('novelView.dirty');
+        return (
+            editHistory.cursor !== lastExportCursor ||
+            viewSnapshot() !== savedView ||
+            !!events.invoke('novelView.dirty')
+        );
     });
 
     events.on('doc.saved', () => {
         lastExportCursor = editHistory.cursor;
+        savedView = viewSnapshot();
     });
 
     // force render on some events
 
     [
-        'camera.mode', 'camera.overlay', 'camera.splatSize', 'view.outlineSelection',
-        'view.centersUseGaussianColor', 'view.bands', 'view.minPixelSize', 'view.stochastic', 'view.perfOverlay', 'camera.bound', 'camera.boundDimensions', 'camera.showPoses', 'camera.poseSize',
-        'camera.showInfo', 'selection.changed', 'tool.coordSpace', 'colorPanel.pendingChanged'
+        'view.mode',
+        'view.centerSize',
+        'view.ringSize',
+        'view.editView',
+        'view.markersOnly',
+        'view.selectionColor',
+        'view.outlineSelection',
+        'view.tintCenters',
+        'view.tintRings',
+        'view.bands',
+        'view.minPixelSize',
+        'view.stochastic',
+        'view.sortMode',
+        'view.antiAlias',
+        'view.perfOverlay',
+        'view.overdraw',
+        'camera.bound',
+        'camera.boundDimensions',
+        'camera.showPoses',
+        'camera.poseSize',
+        'camera.showInfo',
+        'selection.changed',
+        'selection.useDepth',
+        'tool.coordSpace',
+        'colorPanel.pendingChanged'
     ].forEach((eventName) => {
         events.on(eventName, () => {
             scene.forceRender = true;
@@ -97,21 +190,29 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
 
     setGridVisible(scene.config.show.grid);
 
-    // grid.plane
+    // grid.planes: the set of planes drawn, in xz, xy, yz order
 
-    const setGridPlane = (plane: GridPlane) => {
-        if (plane !== scene.grid.plane) {
-            scene.grid.plane = plane;
-            events.fire('grid.plane', plane);
+    const planeOrder: GridPlane[] = ['xz', 'xy', 'yz'];
+
+    const setGridPlanes = (planes: GridPlane[]) => {
+        const next = planeOrder.filter((plane) => planes.includes(plane));
+        if (next.join() !== scene.grid.planes.join()) {
+            scene.grid.planes = next;
+            events.fire('grid.planes', next.slice());
         }
     };
 
-    events.function('grid.plane', () => {
-        return scene.grid.plane;
+    events.function('grid.planes', () => {
+        return scene.grid.planes.slice();
     });
 
-    events.on('grid.setPlane', (plane: GridPlane) => {
-        setGridPlane(plane);
+    events.on('grid.setPlanes', (planes: GridPlane[]) => {
+        setGridPlanes(planes);
+    });
+
+    events.on('grid.togglePlane', (plane: GridPlane) => {
+        const planes = scene.grid.planes;
+        setGridPlanes(planes.includes(plane) ? planes.filter((p) => p !== plane) : [...planes, plane]);
     });
 
     // camera.fovDolly
@@ -284,8 +385,10 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
     // camera.focus
 
     events.on('camera.focus', () => {
+        events.fire('camera.setControlMode', 'orbit');
+
         // the active tool's focus target (e.g. orient points) takes precedence
-        const toolFocus: { position: Vec3, radius: number } | null = events.invoke('tool.focus');
+        const toolFocus: { position: Vec3; radius: number } | null = events.invoke('tool.focus');
         if (toolFocus) {
             scene.camera.focus({
                 focalPoint: toolFocus.position,
@@ -298,9 +401,7 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
         const splat = selectedSplats()[0];
         if (splat) {
             // use current bounds (caller should have awaited the operation that changed data)
-            const bound = splat.numSelected > 0 ?
-                splat.selectionBound :
-                splat.localBound;
+            const bound = splat.numSelected > 0 ? splat.selectionBound : splat.localBound;
             vec.copy(bound.center);
 
             const worldTransform = splat.worldTransform;
@@ -334,20 +435,23 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
             return;
         }
 
-        events.fire('edit.add', new SetLocalFrameOp({
-            splat,
-            oldOrigin: splat.localFrameOrigin.clone(),
-            oldFrame: splat.localFrame.clone(),
-            newOrigin,
-            newFrame
-        }));
+        events.fire(
+            'edit.add',
+            new SetLocalFrameOp({
+                splat,
+                oldOrigin: splat.localFrameOrigin.clone(),
+                oldFrame: splat.localFrame.clone(),
+                newOrigin,
+                newFrame
+            })
+        );
     });
 
     events.on('camera.reset', () => {
         const { initialAzim, initialElev, initialZoom } = scene.config.controls;
-        const x = Math.sin(initialAzim * Math.PI / 180) * Math.cos(initialElev * Math.PI / 180);
-        const y = -Math.sin(initialElev * Math.PI / 180);
-        const z = Math.cos(initialAzim * Math.PI / 180) * Math.cos(initialElev * Math.PI / 180);
+        const x = Math.sin((initialAzim * Math.PI) / 180) * Math.cos((initialElev * Math.PI) / 180);
+        const y = -Math.sin((initialElev * Math.PI) / 180);
+        const z = Math.cos((initialAzim * Math.PI) / 180) * Math.cos((initialElev * Math.PI) / 180);
         const zoom = initialZoom;
 
         scene.camera.setPose(new Vec3(x * zoom, y * zoom, z * zoom), new Vec3(0, 0, 0));
@@ -356,12 +460,24 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
     // handle camera align events
     events.on('camera.align', (axis: string) => {
         switch (axis) {
-            case 'px': scene.camera.setAzimElev(90, 0); break;
-            case 'py': scene.camera.setAzimElev(0, -90); break;
-            case 'pz': scene.camera.setAzimElev(0, 0); break;
-            case 'nx': scene.camera.setAzimElev(270, 0); break;
-            case 'ny': scene.camera.setAzimElev(0, 90); break;
-            case 'nz': scene.camera.setAzimElev(180, 0); break;
+            case 'px':
+                scene.camera.setAzimElev(90, 0);
+                break;
+            case 'py':
+                scene.camera.setAzimElev(0, -90);
+                break;
+            case 'pz':
+                scene.camera.setAzimElev(0, 0);
+                break;
+            case 'nx':
+                scene.camera.setAzimElev(270, 0);
+                break;
+            case 'ny':
+                scene.camera.setAzimElev(0, 90);
+                break;
+            case 'nz':
+                scene.camera.setAzimElev(180, 0);
+                break;
         }
 
         // switch to ortho mode
@@ -374,189 +490,431 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
         return splat?.numSelected > 0;
     });
 
-    events.on('select.all', () => {
-        selectedSplats().forEach((splat) => {
-            events.fire('edit.add', new SelectAllOp(splat));
-        });
-    });
+    // the UI entry points adapt to the editor API, which owns the commands:
+    // same ops, same command-slot discipline. As before, they do nothing
+    // without an active visible layer (the API would reject instead)
+    const withActive = (command: () => Promise<unknown>) => {
+        if (selectedSplats().length > 0) {
+            command().catch((error) => {
+                // UI shortcuts can run with an empty selection, or lose their
+                // target while waiting for a previous command.
+                if (
+                    error instanceof EditorError &&
+                    ['empty_selection', 'layer_removed', 'layer_hidden'].includes(error.code)
+                )
+                    return;
+                console.error(error);
+            });
+        }
+    };
 
-    events.on('select.none', () => {
-        selectedSplats().forEach((splat) => {
-            events.fire('edit.add', new SelectNoneOp(splat));
-        });
-    });
+    events.on('select.all', () => withActive(() => api.selection.all()));
 
-    events.on('select.invert', () => {
-        selectedSplats().forEach((splat) => {
-            events.fire('edit.add', new SelectInvertOp(splat));
-        });
-    });
+    events.on('select.none', () => withActive(() => api.selection.none()));
 
-    events.on('select.mask', (op: 'add'|'remove'|'set'|'intersect', mask: Uint8Array | Uint32Array) => {
+    events.on('select.invert', () => withActive(() => api.selection.invert()));
+
+    // fire-and-forget mask application. SelectOp consumes the mask in its
+    // constructor, which runs here, synchronously, so a pooled mask can be
+    // released as soon as this returns. callers already running in a command
+    // slot should use select.applyMask so the op is built and applied in that
+    // slot rather than queued behind it
+    events.on('select.mask', (op: 'add' | 'remove' | 'set' | 'intersect', mask: Uint8Array | Uint32Array) => {
         selectedSplats().forEach((splat) => {
             events.fire('edit.add', new SelectOp(splat, op, mask));
         });
     });
 
-    // run the GPU intersect + the resulting SelectOp inside one queued task so the
-    // gpu readback is ordered relative to other queued history ops (rapid drag +
-    // undo, drag-while-camera-settling, etc).
-    const runSelectIntersect = (splat: Splat, op: 'add'|'remove'|'set'|'intersect', options: any) => {
-        return scene.commandQueue.enqueue(async () => {
-            const data = await scene.dataProcessor.intersect(options, splat);
-            // SelectOp consumes `data` synchronously in its constructor
-            // (IndexRanges.fromPredicate iterates immediately), so we can
-            // return the buffer to the pool as soon as the op is constructed.
-            events.fire('edit.add', new SelectOp(splat, op, data));
-            scene.dataProcessor.releaseMask(data);
-        });
+    // in-slot mask application: builds the SelectOp from the flags as they are
+    // in the slot and applies it before resolving. the caller releases the
+    // mask after this resolves
+    events.function(
+        'select.applyMask',
+        async (ctx: CommandContext, op: 'add' | 'remove' | 'set' | 'intersect', mask: Uint8Array | Uint32Array) => {
+            for (const splat of selectedSplats()) {
+                if (!splat.scene) continue;
+                await ctx.apply(new SelectOp(splat, op, mask));
+            }
+        }
+    );
+
+    // the GPU intersect and the resulting SelectOp run inside one command slot
+    // so the readback is ordered relative to other queued history ops (rapid
+    // drag + undo, drag-while-camera-settling, etc) and the op lands in that
+    // slot rather than behind whatever was queued during the readback. the
+    // in-slot functions take the slot's context and never enqueue: the gesture
+    // that owns the slot (runSelectionGesture) calls them directly. The
+    // implementation is the editor API's
+    const selectIntersect = (
+        ctx: CommandContext,
+        splat: Splat,
+        op: 'add' | 'remove' | 'set' | 'intersect',
+        options: IntersectOptions,
+        frame?: CameraFrame
+    ) => {
+        return intersectSelect(scene, ctx, splat, op, options, frame);
     };
 
-    // transform maps the unit sphere (diameter 1) to world space
-    events.on('select.bySphere', async (op: 'add'|'remove'|'set'|'intersect', transform: Mat4) => {
-        for (const splat of selectedSplats()) {
-            await runSelectIntersect(splat, op, {
-                sphere: { transform }
-            });
+    // which machinery a screen-space select gesture runs on: depth on -> the
+    // per-pixel id pick (frontmost wins, op-aware peeling); depth off -> the
+    // centers intersect at footprint 0, otherwise the footprint pass, which
+    // tests each splat's projected ellipse against the region through all depths
+    const selectionMethod = () => {
+        if (events.invoke('selection.useDepth')) {
+            return 'pick';
         }
-    });
+        return (events.invoke('selection.footprint') as number) > 0 ? 'footprint' : 'centers';
+    };
 
-    // transform maps the unit cube (side 1) to world space
-    events.on('select.byBox', async (op: 'add'|'remove'|'set'|'intersect', transform: Mat4) => {
-        for (const splat of selectedSplats()) {
-            await runSelectIntersect(splat, op, {
-                box: { transform }
-            });
+    type SelectRegion = { y0: number; y1: number; intervals: Uint32Array };
+
+    // footprint is passed in rather than read here: the task runs from the
+    // queue after the gesture, and toggling the footprint in between must not
+    // change an already-finished stroke's semantics
+    const footprintSelect = async (
+        ctx: CommandContext,
+        splat: Splat,
+        op: 'add' | 'remove' | 'set' | 'intersect',
+        region: SelectRegion,
+        footprint: number,
+        frame: CameraFrame
+    ) => {
+        if (!splat.scene) return;
+        const data = await scene.projectedSplatRenderer.footprintIntersect(splat, region, footprint, frame);
+        if (data) {
+            await ctx.apply(new SelectOp(splat, op, data));
         }
-    });
+    };
 
-    events.function('select.rect', async (op: 'add'|'remove'|'set'|'intersect', rect: any) => {
-        const mode = events.invoke('camera.mode');
+    // centers + depth: exactly the surface (rings) pick - the splats visible
+    // in the region, rendered at full footprint with the same op filtering so
+    // peeling works identically - narrowed to those whose center lies in the
+    // region. The centers test reuses the through-mode intersect compute
+    const visibleCentersSelect = async (
+        ctx: CommandContext,
+        splat: Splat,
+        op: 'add' | 'remove' | 'set' | 'intersect',
+        visible: Set<number>,
+        options: IntersectOptions,
+        frame: CameraFrame
+    ) => {
+        if (!splat.scene) return;
+        const data = await scene.dataProcessor.intersect(options, splat, frame);
+        let selectOp: SelectOp;
+        try {
+            for (let i = 0; i < splat.instances.count; i++) {
+                if (data[i] && !visible.has(i)) {
+                    data[i] = 0;
+                }
+            }
+            selectOp = new SelectOp(splat, op, data);
+        } finally {
+            scene.dataProcessor.releaseMask(data);
+        }
+        await ctx.apply(selectOp);
+    };
 
-        for (const splat of selectedSplats()) {
-            if (mode === 'centers') {
-                await runSelectIntersect(splat, op, {
-                    rect: { x1: rect.start.x, y1: rect.start.y, x2: rect.end.x, y2: rect.end.y }
-                });
-            } else if (mode === 'rings') {
-                scene.camera.pickPrep(splat, op);
-                const pick = await scene.camera.pickRect(
-                    rect.start.x,
-                    rect.start.y,
-                    rect.end.x - rect.start.x,
-                    rect.end.y - rect.start.y
-                );
+    const maskRegion = (
+        frame: CameraFrame,
+        context: CanvasRenderingContext2D,
+        maskWidth: number,
+        maskHeight: number
+    ): SelectRegion => {
+        const { width, height } = frame.target;
+        const mask = context.getImageData(0, 0, maskWidth, maskHeight);
+        const xScale = width / maskWidth;
 
-                const sortedIds = new Uint32Array(new Set(pick)).sort();
-                events.fire('edit.add', new SelectOp(splat, op, sortedIds));
+        // covered runs of a mask row, scaled to render-target pixels
+        const rowRuns = (maskY: number) => {
+            const runs: number[] = [];
+            const rowBase = maskY * maskWidth * 4;
+            let start = -1;
+            for (let x = 0; x <= maskWidth; x++) {
+                const covered = x < maskWidth && mask.data[rowBase + x * 4 + 3] === 255;
+                if (covered && start === -1) {
+                    start = x;
+                } else if (!covered && start !== -1) {
+                    runs.push(Math.floor(start * xScale), Math.ceil(x * xScale) - 1);
+                    start = -1;
+                }
+            }
+            return runs;
+        };
+
+        // mask row bounds
+        let my0 = maskHeight;
+        let my1 = -1;
+        for (let y = 0; y < maskHeight; y++) {
+            const rowBase = y * maskWidth * 4;
+            for (let x = 0; x < maskWidth; x++) {
+                if (mask.data[rowBase + x * 4 + 3] === 255) {
+                    my0 = Math.min(my0, y);
+                    my1 = Math.max(my1, y);
+                    break;
+                }
             }
         }
+        if (my1 < my0) {
+            return emptyRegion();
+        }
+
+        const py0 = Math.max(0, Math.floor((my0 / maskHeight) * height));
+        const py1 = Math.min(height - 1, Math.ceil(((my1 + 1) / maskHeight) * height) - 1);
+        const cache = new Map<number, number[]>();
+        const rows: number[][] = [];
+        for (let r = py0; r <= py1; r++) {
+            const maskY = Math.min(maskHeight - 1, Math.floor(((r + 0.5) / height) * maskHeight));
+            let runs = cache.get(maskY);
+            if (!runs) {
+                runs = rowRuns(maskY);
+                cache.set(maskY, runs);
+            }
+            rows.push(runs);
+        }
+        return packRegion(py0, py1, rows);
+    };
+
+    // world-space volume selection. transform maps the unit sphere (diameter 1)
+    // / unit cube (side 1) to world space
+    events.on('select.bySphere', (op: 'add' | 'remove' | 'set' | 'intersect', transform: Mat4) => {
+        withActive(() => api.selection.byVolume('sphere', transform, PUBLIC_OP[op]));
     });
 
-    let maskTexture: Texture = null;
+    events.on('select.byBox', (op: 'add' | 'remove' | 'set' | 'intersect', transform: Mat4) => {
+        withActive(() => api.selection.byVolume('box', transform, PUBLIC_OP[op]));
+    });
 
-    events.function('select.byMask', async (op: 'add'|'remove'|'set'|'intersect', canvas: HTMLCanvasElement, context: CanvasRenderingContext2D) => {
-        const mode = events.invoke('camera.mode');
+    // the screen-space gestures snapshot their inputs at invocation - the
+    // camera frame, target size and footprint the user saw, the target layers
+    // and a private copy of the stroke - and run every pick, intersect and op
+    // for every target in one command slot (see runSelectionGesture)
+    const gestureSnapshot = () => ({
+        frame: scene.camera.captureFrame(),
+        method: selectionMethod(),
+        footprint: events.invoke('selection.footprint') as number,
+        splats: selectedSplats()
+    });
 
-        for (const splat of selectedSplats()) {
-            if (mode === 'centers') {
-                // create mask texture
-                if (!maskTexture || maskTexture.width !== canvas.width || maskTexture.height !== canvas.height) {
-                    if (maskTexture) {
-                        maskTexture.destroy();
-                    }
-                    maskTexture = new Texture(scene.graphicsDevice);
-                }
-                maskTexture.setSource(canvas);
+    events.function('select.rect', (op: 'add' | 'remove' | 'set' | 'intersect', rect: ScreenRect) => {
+        if (selectedSplats().length > 0) return api.viewport.selectRect(rect, PUBLIC_OP[op]);
+    });
 
-                await runSelectIntersect(splat, op, {
-                    mask: maskTexture
-                });
-            } else if (mode === 'rings') {
-                const mask = context.getImageData(0, 0, canvas.width, canvas.height);
+    // build an operation-private mask texture from the stroke canvas: the gpu
+    // upload from setSource is deferred until the queued intersect dispatches,
+    // so the pixels are copied into a fresh canvas nothing else repaints, and
+    // the texture is not shared with any other gesture. Callers destroy it
+    // once their queued tasks have consumed it.
+    const createMaskTexture = (canvas: HTMLCanvasElement) => {
+        const snapshot = document.createElement('canvas');
+        snapshot.width = canvas.width;
+        snapshot.height = canvas.height;
+        snapshot.getContext('2d').drawImage(canvas, 0, 0);
+        const texture = new Texture(scene.graphicsDevice);
+        texture.setSource(snapshot);
+        return texture;
+    };
 
-                // calculate mask bound so we limit pixel operations
-                let mx0 = mask.width - 1;
-                let my0 = mask.height - 1;
-                let mx1 = 0;
-                let my1 = 0;
-                for (let y = 0; y < mask.height; ++y) {
-                    for (let x = 0; x < mask.width; ++x) {
-                        if (mask.data[(y * mask.width + x) * 4 + 3] === 255) {
-                            mx0 = Math.min(mx0, x);
-                            my0 = Math.min(my0, y);
-                            mx1 = Math.max(mx1, x);
-                            my1 = Math.max(my1, y);
+    events.function(
+        'select.byMask',
+        (op: 'add' | 'remove' | 'set' | 'intersect', canvas: HTMLCanvasElement, context: CanvasRenderingContext2D) => {
+            return runSelectionGesture(scene.commandQueue, {
+                // the canvas reads are part of the snapshot so later gestures
+                // repainting it can't leak into this selection (or make splats
+                // within one gesture see different masks). the texture is
+                // allocated last: nothing after it can throw and leak it
+                snapshot: () => {
+                    const inputs = gestureSnapshot();
+                    const { frame, method } = inputs;
+                    return {
+                        ...inputs,
+                        region: method === 'footprint' ? maskRegion(frame, context, canvas.width, canvas.height) : null,
+                        maskPixels: method === 'pick' ? context.getImageData(0, 0, canvas.width, canvas.height) : null,
+                        maskTexture: method === 'footprint' ? null : createMaskTexture(canvas)
+                    };
+                },
+                run: async ({ frame, method, footprint, splats, region, maskPixels, maskTexture }, ctx) => {
+                    for (const splat of splats) {
+                        if (!splat.scene) continue;
+                        if (method === 'centers') {
+                            await selectIntersect(
+                                ctx,
+                                splat,
+                                op,
+                                {
+                                    mask: maskTexture
+                                },
+                                frame
+                            );
+                        } else if (method === 'footprint') {
+                            await footprintSelect(ctx, splat, op, region, footprint, frame);
+                        } else if (footprint === 0) {
+                            // centres: those in the mask whose gaussians show
+                            // enough, the rule the centre markers follow
+                            const visible = await scene.camera.pickVisibleCenters(ctx, frame, splat, op);
+                            await visibleCentersSelect(ctx, splat, op, visible, { mask: maskTexture }, frame);
+                        } else {
+                            const mask = maskPixels;
+
+                            // calculate mask bound so we limit pixel operations
+                            let mx0 = mask.width - 1;
+                            let my0 = mask.height - 1;
+                            let mx1 = 0;
+                            let my1 = 0;
+                            for (let y = 0; y < mask.height; ++y) {
+                                for (let x = 0; x < mask.width; ++x) {
+                                    if (mask.data[(y * mask.width + x) * 4 + 3] === 255) {
+                                        mx0 = Math.min(mx0, x);
+                                        my0 = Math.min(my0, y);
+                                        mx1 = Math.max(mx1, x);
+                                        my1 = Math.max(my1, y);
+                                    }
+                                }
+                            }
+
+                            // Convert mask bounds to normalized coordinates
+                            const nx0 = mx0 / mask.width;
+                            const ny0 = my0 / mask.height;
+                            const nx1 = (mx1 + 1) / mask.width;
+                            const ny1 = (my1 + 1) / mask.height;
+                            const nw = nx1 - nx0;
+                            const nh = ny1 - ny0;
+
+                            // map each pixel actually read back into the mask through
+                            // the readback's own rectangle and target size: the read
+                            // is rounded outward to whole pixels, and the render target
+                            // may have been resized while this gesture waited for its slot
+                            const pick = await scene.camera.pickIds(ctx, frame, splat, op, footprint, nx0, ny0, nw, nh);
+                            const { ids, width: pw, height: ph } = pick;
+
+                            const selected = new Set<number>();
+                            for (let y = 0; y < ph; ++y) {
+                                const my = Math.floor(((pick.y + y + 0.5) / pick.targetHeight) * mask.height);
+                                for (let x = 0; x < pw; ++x) {
+                                    const mx = Math.floor(((pick.x + x + 0.5) / pick.targetWidth) * mask.width);
+                                    if (mask.data[(my * mask.width + mx) * 4] === 255) {
+                                        selected.add(ids[y * pw + x]);
+                                    }
+                                }
+                            }
+
+                            await ctx.apply(new SelectOp(splat, op, new Uint32Array(selected).sort()));
                         }
                     }
-                }
+                },
+                release: ({ maskTexture }) => maskTexture?.destroy()
+            });
+        }
+    );
 
-                // Convert mask bounds to normalized coordinates
-                const nx0 = mx0 / mask.width;
-                const ny0 = my0 / mask.height;
-                const nx1 = (mx1 + 1) / mask.width;
-                const ny1 = (my1 + 1) / mask.height;
-                const nw = nx1 - nx0;
-                const nh = ny1 - ny0;
+    // points are stroke samples in normalized screen coordinates with radii in
+    // css pixels. Each sample is depth-picked to a world position and the world
+    // radius matched to the on-screen brush size, giving a capsule path the
+    // compute pass tests splat centers against.
+    events.function(
+        'select.bySphereBrush',
+        (
+            op: 'add' | 'remove' | 'set' | 'intersect',
+            points: { x: number; y: number; radius: number }[],
+            canvas: HTMLCanvasElement
+        ) => {
+            return runSelectionGesture(scene.commandQueue, {
+                // the shared stroke canvas may be repainted by another tool before
+                // the queued work runs, so the mask is a private copy
+                snapshot: () => ({ ...gestureSnapshot(), mask: createMaskTexture(canvas) }),
+                // the depth picking and the intersect run against the same scene
+                // state through the in-slot pickDepths and selectIntersect: the
+                // public intersectMany would enqueue behind this task and deadlock
+                run: async ({ frame, footprint, splats, mask }, ctx) => {
+                    const hits = await scene.camera.pickDepths(ctx, frame, points, splats);
+                    const path: number[] = [];
+                    let previous: { position: Vec3; radius: number } | null = null;
 
-                scene.camera.pickPrep(splat, op);
-                const pick = await scene.camera.pickRect(nx0, ny0, nw, nh);
-
-                // Calculate actual pixel dimensions for iteration
-                const { width, height } = scene.targetSize;
-
-                // Convert normalized coordinates to render target pixels
-                const px = Math.floor(nx0 * width);
-                const py = Math.floor(ny0 * height);
-                const pw = Math.max(1, Math.ceil((nx0 + nw) * width) - px);
-                const ph = Math.max(1, Math.ceil((ny0 + nh) * height) - py);
-
-                const selected = new Set<number>();
-                for (let y = 0; y < ph; ++y) {
-                    for (let x = 0; x < pw; ++x) {
-                        const mx = Math.floor((nx0 + x / width) * mask.width);
-                        const my = Math.floor((ny0 + y / height) * mask.height);
-                        if (mask.data[(my * mask.width + mx) * 4] === 255) {
-                            selected.add(pick[y * pw + x]);
+                    for (let i = 0; i < points.length; ++i) {
+                        const hit = hits[i];
+                        if (!hit) {
+                            previous = null;
+                            continue;
                         }
+
+                        const radius = points[i].radius * frame.pixelScale * (frame.ortho ? 1 : hit.depth);
+                        const startsPath =
+                            !previous ||
+                            previous.position.distance(hit.position) > Math.max(previous.radius, radius) * 2;
+                        path.push(hit.position.x, hit.position.y, hit.position.z, startsPath ? -radius : radius);
+                        previous = { position: hit.position, radius };
+                    }
+
+                    const pathPoints = new Float32Array(path);
+                    for (const splat of splats) {
+                        await selectIntersect(
+                            ctx,
+                            splat,
+                            op,
+                            {
+                                sphereBrush: { points: pathPoints, mask, footprint }
+                            },
+                            frame
+                        );
+                    }
+                },
+                release: ({ mask }) => mask.destroy()
+            });
+        }
+    );
+
+    events.function('select.point', (op: 'add' | 'remove' | 'set' | 'intersect', point: { x: number; y: number }) => {
+        return runSelectionGesture(scene.commandQueue, {
+            snapshot: gestureSnapshot,
+            run: async ({ frame, method, footprint, splats }, ctx) => {
+                const { width, height } = frame.target;
+                for (const splat of splats) {
+                    if (!splat.scene) continue;
+                    if (method === 'centers') {
+                        await selectIntersect(
+                            ctx,
+                            splat,
+                            op,
+                            {
+                                rect: {
+                                    x1: point.x,
+                                    y1: point.y,
+                                    x2: point.x + 1 / width,
+                                    y2: point.y + 1 / height
+                                }
+                            },
+                            frame
+                        );
+                    } else if (method === 'footprint') {
+                        await footprintSelect(
+                            ctx,
+                            splat,
+                            op,
+                            rectRegion(frame, point.x, point.y, point.x + 1 / width, point.y + 1 / height),
+                            footprint,
+                            frame
+                        );
+                    } else {
+                        // depth-mode clicks deliberately ignore the footprint toggle
+                        // and pick the frontmost splat under the cursor: requiring a
+                        // visible center at the clicked pixel (as rect/mask gestures do
+                        // in centers mode) would make clicking practically never land.
+                        // Use normalized coordinates with minimal size for single pixel pick
+                        const { ids } = await scene.camera.pickIds(
+                            ctx,
+                            frame,
+                            splat,
+                            op,
+                            footprint,
+                            point.x,
+                            point.y,
+                            1 / width,
+                            1 / height
+                        );
+                        await ctx.apply(new SelectOp(splat, op, new Uint32Array([ids[0]])));
                     }
                 }
-
-                const sortedIds = new Uint32Array(selected).sort();
-                events.fire('edit.add', new SelectOp(splat, op, sortedIds));
             }
-        }
-    });
-
-    events.function('select.point', async (op: 'add'|'remove'|'set'|'intersect', point: { x: number, y: number }) => {
-        const { width, height } = scene.targetSize;
-        const mode = events.invoke('camera.mode');
-
-        for (const splat of selectedSplats()) {
-            if (mode === 'centers') {
-                const splatSize = events.invoke('camera.splatSize');
-                await runSelectIntersect(splat, op, {
-                    rect: {
-                        x1: point.x - splatSize / width,
-                        y1: point.y - splatSize / height,
-                        x2: point.x + splatSize / width,
-                        y2: point.y + splatSize / height
-                    }
-                });
-            } else if (mode === 'rings') {
-                scene.camera.pickPrep(splat, op);
-
-                // Use normalized coordinates with minimal size for single pixel pick
-                const pickResult = await scene.camera.pickRect(
-                    point.x,
-                    point.y,
-                    1 / width,
-                    1 / height
-                );
-                const pickId = pickResult[0];
-                events.fire('edit.add', new SelectOp(splat, op, new Uint32Array([pickId])));
-            }
-        }
+        });
     });
 
     // Eyedropper selection with SelectOp so undo/redo and selection state updates remain consistent.
@@ -564,60 +922,70 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
     // TO DO:
     // -  alternative distance metrics such as HSV.
     // -  alternative UI for threshold, two handles for min/max?
-    events.function('select.colorMatch', async (op: 'add'|'remove'|'set', point: { x: number, y: number }, threshold = 0) => {
-        const splats = selectedSplats();
-        const targetSize = scene.targetSize;
-        if (!splats.length || !targetSize || !point) {
-            return;
-        }
-
-        const { width, height } = targetSize;
-        if (!width || !height) {
-            return;
-        }
-
-        // Clamp normalized coordinates to valid range
-        const nx = Math.max(0, Math.min(1, point.x));
-        const ny = Math.max(0, Math.min(1, point.y));
-        const colorThreshold = Math.min(1, Math.max(0, Number.isFinite(threshold) ? threshold : 0));
-
-        for (const splat of splats) {
-            scene.camera.pickPrep(splat, 'set');
-            // Use normalized coordinates with minimal size for single pixel pick
-            const pickBuffer = await scene.camera.pickRect(nx, ny, 1 / width, 1 / height);
-            const pickId = pickBuffer?.[0];
-            if (pickId === undefined || pickId === 0xffffffff) {
-                continue;
+    events.function(
+        'select.colorMatch',
+        (op: 'add' | 'remove' | 'set' | 'intersect', point: { x: number; y: number }, threshold = 0) => {
+            if (!point) {
+                return;
             }
 
-            if (pickId < 0 || pickId >= splat.instances.count) {
-                continue;
-            }
-            await scene.commandQueue.enqueue(async () => {
-                const mask = await scene.dataProcessor.colorMatch(splat, pickId, colorThreshold, {
-                    entityMatrix: splat.entity.getWorldTransform(),
-                    cameraPos: scene.camera.position
-                });
-                events.fire('edit.add', new SelectOp(splat, op, mask));
-                scene.dataProcessor.releaseMask(mask);
+            // Clamp normalized coordinates to valid range
+            const nx = Math.max(0, Math.min(1, point.x));
+            const ny = Math.max(0, Math.min(1, point.y));
+            const colorThreshold = Math.min(1, Math.max(0, Number.isFinite(threshold) ? threshold : 0));
+
+            return runSelectionGesture(scene.commandQueue, {
+                snapshot: gestureSnapshot,
+                run: async ({ frame, footprint, splats }, ctx) => {
+                    const { width, height } = frame.target;
+                    if (!width || !height) {
+                        return;
+                    }
+
+                    for (const splat of splats) {
+                        if (!splat.scene) continue;
+                        // Use normalized coordinates with minimal size for single pixel pick
+                        const { ids } = await scene.camera.pickIds(
+                            ctx,
+                            frame,
+                            splat,
+                            'set',
+                            footprint,
+                            nx,
+                            ny,
+                            1 / width,
+                            1 / height
+                        );
+                        const pickId = ids[0];
+                        if (pickId === undefined || pickId === 0xffffffff) {
+                            continue;
+                        }
+
+                        if (pickId < 0 || pickId >= splat.instances.count) {
+                            continue;
+                        }
+                        // the view-dependent colour is evaluated from the gesture's camera
+                        const mask = await scene.dataProcessor.colorMatch(splat, pickId, colorThreshold, {
+                            entityMatrix: splat.entity.getWorldTransform(),
+                            cameraPos: frame.position
+                        });
+                        let selectOp: SelectOp;
+                        try {
+                            selectOp = new SelectOp(splat, op, mask);
+                        } finally {
+                            scene.dataProcessor.releaseMask(mask);
+                        }
+                        await ctx.apply(selectOp);
+                    }
+                }
             });
         }
-    });
+    );
 
-    events.on('select.hide', () => {
-        selectedSplats().forEach((splat) => {
-            events.fire('edit.add', new HideSelectionOp(splat));
-        });
-    });
+    events.on('select.hide', () => withActive(() => api.selection.hide()));
 
     events.on('select.unhide', () => {
-        const ops = (scene.getElementsByType(ElementType.splat) as Splat[])
-        .map(splat => new UnhideAllOp(splat))
-        .filter(op => !op.ranges.empty);
-
-        if (ops.length > 0) {
-            events.fire('edit.add', ops.length === 1 ? ops[0] : new MultiOp(ops));
-        }
+        api.selection.unhide();
     });
 
     events.on('select.delete', () => {
@@ -629,9 +997,7 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
         if (events.invoke('polygonSelection.removeLastPoint')) {
             return;
         }
-        selectedSplats().forEach((splat) => {
-            editHistory.add(new RemoveInstancesOp(splat));
-        });
+        withActive(() => api.selection.delete());
     });
 
     // Duplicate and separate both create a new layer holding the selected
@@ -639,84 +1005,136 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
     // copies the instance list only: no gaussians are duplicated, and there is no
     // PLY round trip to lose SH precision, drop extra columns or reorder out of
     // Morton. The asset is reference counted, so it outlives either layer.
-    const performSelectionFunc = (func: 'duplicate' | 'separate') => {
-        const splat = selectedSplats()[0];
-        if (!splat) {
-            return;
-        }
+    events.on('edit.duplicate', () => withActive(() => api.selection.duplicate()));
 
-        const ranges = selectedRanges(splat);
-        if (ranges.count === 0) {
-            return;
-        }
-
-        const copy = splat.createLayer(ranges, splat.name);
-
-        if (func === 'separate') {
-            editHistory.add(new MultiOp([
-                new RemoveInstancesOp(splat),
-                new AddSplatOp(scene, copy)
-            ]));
-        } else {
-            editHistory.add(new AddSplatOp(scene, copy));
-        }
-    };
-
-    // duplicate the current selection
-    events.on('edit.duplicate', () => {
-        performSelectionFunc('duplicate');
-    });
-
-    events.on('edit.separate', () => {
-        performSelectionFunc('separate');
-    });
+    events.on('edit.separate', () => withActive(() => api.selection.separate()));
 
     // bake the panel's pending grade into the selected gaussians. `params` are the
     // seven authored values; the op composes them onto whatever grade the targets
     // already carry, so applying twice is the same as applying the composition.
-    events.on('edit.applyColor', (params: GradeParams) => {
-        const splat = events.invoke('selection') as Splat;
-        if (splat) {
-            editHistory.add(new SplatsColorOp({ splat, grade: gradeTerms(params, createGradeTerms()) }));
-        }
-    });
+    events.on('edit.applyColor', (params: GradeParams) => withActive(() => api.color.apply(params)));
 
     // clear the grade on the selected gaussians
-    events.on('edit.resetColor', () => {
-        const splat = events.invoke('selection') as Splat;
-        if (splat) {
-            editHistory.add(new SplatsColorOp({ splat, grade: null }));
+    events.on('edit.resetColor', () => withActive(() => api.color.reset()));
+
+    events.on('scene.reset', () => withActive(() => api.selection.restoreDeleted()));
+
+    // ring thickness, shared by both modes
+
+    let ringSize = 4;
+
+    events.function('view.ringSize', () => ringSize);
+
+    events.on('view.setRingSize', (value: number) => {
+        if (value !== ringSize) {
+            ringSize = value;
+            events.fire('view.ringSize', value);
         }
     });
 
-    events.on('scene.reset', () => {
-        selectedSplats().forEach((splat) => {
-            editHistory.add(new RestoreMissingInstancesOp(splat));
-        });
-    });
+    // markers switch (tab): while off, unselected gaussians render raw - no
+    // centres or rings, no tint, gaussians on - whatever the mode's settings
+    // say, so it toggles between the editing view and the plain scene. The
+    // selected gaussians keep their indicators. Off by default and stored as
+    // a preference
+    let editView = false;
 
-    // camera mode (visual: centers/rings)
-
-    let activeMode = 'centers';
-
-    const setCameraMode = (mode: string) => {
-        if (mode !== activeMode) {
-            activeMode = mode;
-            events.fire('camera.mode', activeMode);
+    const setEditView = (value: boolean) => {
+        if (value !== editView) {
+            editView = value;
+            events.fire('view.editView', value);
         }
     };
 
-    events.function('camera.mode', () => {
-        return activeMode;
+    events.function('view.editView', () => editView);
+
+    events.on('view.setEditView', setEditView);
+
+    events.on('view.toggleEditView', () => {
+        setEditView(!editView);
     });
 
-    events.on('camera.setMode', (mode: string) => {
-        setCameraMode(mode);
+    // screen-space picks take the visible surface (true) or everything through
+    // all depths (false). The mode strip's X-Ray toggle is this, inverted.
+    // Global: it is a property of the viewport, not of the mode
+    let useDepth = false;
+
+    events.function('selection.useDepth', () => useDepth);
+
+    events.on('selection.setUseDepth', (value: boolean) => {
+        if (value !== useDepth) {
+            useDepth = value;
+            events.fire('selection.useDepth', value);
+        }
     });
 
-    events.on('camera.toggleMode', () => {
-        setCameraMode(events.invoke('camera.mode') === 'centers' ? 'rings' : 'centers');
+    events.on('selection.toggleUseDepth', () => {
+        events.fire('selection.setUseDepth', !useDepth);
     });
+
+    // the global switches of the view, each stored as a preference. The
+    // unselected markers' colour, one switch per marker: the flat unselected
+    // colour (tinted) or the gaussians' own. A centre dot in its gaussian's
+    // colour vanishes into the gaussian, so centres tint by default; a ring
+    // sits where the gaussian is faint, so rings show the splat colours by
+    // default. Selected markers always take the selection colour. Markers
+    // only hides the gaussian fill while the markers are up, the selection
+    // tint fills the selected gaussians with the selection colour, and the
+    // outline draws the selection's silhouette. With the markers down those
+    // two show the selection, its markers only when both are off
+    const capitalize = (s: string) => `${s[0].toUpperCase()}${s.slice(1)}`;
+
+    const flag = (name: string, initial: boolean) => {
+        let value = initial;
+        events.function(`view.${name}`, () => value);
+        events.on(`view.set${capitalize(name)}`, (next: boolean) => {
+            if (next !== value) {
+                value = next;
+                events.fire(`view.${name}`, value);
+            }
+        });
+    };
+
+    flag('tintCenters', true);
+    flag('tintRings', false);
+    flag('markersOnly', false);
+    flag('selectionColor', true);
+    flag('outlineSelection', false);
+
+    // the mode: which marker every gaussian gets, and what geometry counts
+    // for a screen-space pick. The marker flags the renderer and the API read
+    // follow it, and the fill hides only in the markers-only view
+    let viewMode: ViewMode = 'centers';
+
+    events.function('view.mode', () => viewMode);
+    events.function('view.centers', () => viewMode === 'centers');
+    events.function('view.rings', () => viewMode === 'rings');
+    events.function('view.selectionCenters', () => viewMode === 'centers');
+    events.function('view.selectionRings', () => viewMode === 'rings');
+    events.function('view.gaussians', () => !(editView && events.invoke('view.markersOnly')));
+
+    const setViewMode = (mode: ViewMode) => {
+        if (mode === viewMode) {
+            return;
+        }
+        viewMode = mode;
+        events.fire('view.mode', mode);
+        events.fire('selection.footprint', mode === 'rings' ? 1 : 0);
+    };
+
+    events.on('view.setMode', (mode: ViewMode) => {
+        if (VIEW_MODES.includes(mode)) {
+            setViewMode(mode);
+        }
+    });
+
+    events.on('view.toggleMode', () => {
+        setViewMode(viewMode === 'centers' ? 'rings' : 'centers');
+    });
+
+    // what geometry counts for a screen-space pick: the mode's marker. 0 is
+    // the centre point, 1 the full projected footprint
+    events.function('selection.footprint', () => (viewMode === 'rings' ? 1 : 0));
 
     // camera control mode (orbit/fly)
 
@@ -742,46 +1160,23 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
         setControlMode(controlMode === 'orbit' ? 'fly' : 'orbit');
     });
 
-    // camera overlay
+    // center size
 
-    let cameraOverlay = scene.config.camera.overlay;
+    let centerSize = 2;
 
-    const setCameraOverlay = (enabled: boolean) => {
-        if (enabled !== cameraOverlay) {
-            cameraOverlay = enabled;
-            events.fire('camera.overlay', cameraOverlay);
+    const setCenterSize = (value: number) => {
+        if (value !== centerSize) {
+            centerSize = value;
+            events.fire('view.centerSize', centerSize);
         }
     };
 
-    events.function('camera.overlay', () => {
-        return cameraOverlay;
+    events.function('view.centerSize', () => {
+        return centerSize;
     });
 
-    events.on('camera.setOverlay', (value: boolean) => {
-        setCameraOverlay(value);
-    });
-
-    events.on('camera.toggleOverlay', () => {
-        setCameraOverlay(!events.invoke('camera.overlay'));
-    });
-
-    // splat size
-
-    let splatSize = 2;
-
-    const setSplatSize = (value: number) => {
-        if (value !== splatSize) {
-            splatSize = value;
-            events.fire('camera.splatSize', splatSize);
-        }
-    };
-
-    events.function('camera.splatSize', () => {
-        return splatSize;
-    });
-
-    events.on('camera.setSplatSize', (value: number) => {
-        setSplatSize(value);
+    events.on('view.setCenterSize', (value: number) => {
+        setCenterSize(value);
     });
 
     // camera fly speed
@@ -799,25 +1194,6 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
 
     events.on('camera.setFlySpeed', (value: number) => {
         setFlySpeed(value);
-    });
-
-    // outline selection
-
-    let outlineSelection = false;
-
-    const setOutlineSelection = (value: boolean) => {
-        if (value !== outlineSelection) {
-            outlineSelection = value;
-            events.fire('view.outlineSelection', outlineSelection);
-        }
-    };
-
-    events.function('view.outlineSelection', () => {
-        return outlineSelection;
-    });
-
-    events.on('view.setOutlineSelection', (value: boolean) => {
-        setOutlineSelection(value);
     });
 
     // view spherical harmonic bands
@@ -854,11 +1230,11 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
         }
     });
 
-    // experimental stochastic-transparency splat renderer (1 spp, no sort).
+    // stochastic-transparency splat renderer (1 spp, no sort).
     // 'disabled' never uses it, 'enabled' always does, 'movement' uses it only
     // while the scene is changing - trading the sort for speed exactly when the
     // eye is least able to see the sampling noise - and 'auto' behaves like
-    // 'movement' but only once a sorted frame has proven slow (see
+    // 'movement' while the last sorted frame proved slow (see
     // Scene.autoEngageMs).
 
     let stochastic = 'auto';
@@ -871,6 +1247,22 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
         if (value !== stochastic) {
             stochastic = value;
             events.fire('view.stochastic', value);
+        }
+    });
+
+    // splat sort order: 'radial' sorts by distance to the camera, 'depth' by
+    // depth along its forward axis
+
+    let sortMode = 'radial';
+
+    events.function('view.sortMode', () => {
+        return sortMode;
+    });
+
+    events.on('view.setSortMode', (value: string) => {
+        if (value !== sortMode) {
+            sortMode = value;
+            events.fire('view.sortMode', value);
         }
     });
 
@@ -889,12 +1281,20 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
         }
     });
 
-    // centers gaussian color toggle
-    let centersUseGaussianColor = false;
-    events.function('view.centersUseGaussianColor', () => centersUseGaussianColor);
-    events.on('view.setCentersUseGaussianColor', (value: boolean) => {
-        centersUseGaussianColor = value;
-        events.fire('view.centersUseGaussianColor', value);
+    // overdraw heat map. Session-only: it replaces the scene with a fill count,
+    // so unlike the frame timings it is never stored as a preference
+
+    let overdraw = false;
+
+    events.function('view.overdraw', () => {
+        return overdraw;
+    });
+
+    events.on('view.setOverdraw', (value: boolean) => {
+        if (value !== overdraw) {
+            overdraw = value;
+            events.fire('view.overdraw', value);
+        }
     });
 
     events.function('camera.getPose', () => {
@@ -908,7 +1308,7 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
         };
     });
 
-    events.on('camera.setPose', (pose: { position: Vec3, target: Vec3, fov?: number }, speed = 1) => {
+    events.on('camera.setPose', (pose: { position: Vec3; target: Vec3; fov?: number }, speed = 1) => {
         // assign fov before setPose so distance is computed using the new fovFactor
         if (pose.fov !== undefined) {
             // pose-driven fov (timeline playback, fly-to-pose) is not a user
@@ -927,54 +1327,66 @@ const registerEditorEvents = (events: Events, editHistory: EditHistory, scene: S
 
     // hack: fire events to initialize UI
     events.fire('camera.fov', scene.camera.fov);
-    events.fire('camera.overlay', cameraOverlay);
     events.fire('view.bands', viewBands);
     events.fire('camera.showInfo', showInfo);
-    // needed because view.setStochastic only notifies on a change, so a stored
-    // preference equal to the initial value leaves the ui showing its own default
+    // needed because view.setStochastic and view.setSortMode only notify on a
+    // change, so a stored preference equal to the initial value leaves the ui
+    // showing its own default
     events.fire('view.stochastic', stochastic);
+    events.fire('view.sortMode', sortMode);
 
     // doc serialization
-    events.function('docSerialize.view', () => {
-        const packC = (c: Color) => [c.r, c.g, c.b, c.a];
+    events.function('docSerialize.view', (): ViewSettings => {
+        const pack = (c: Color) => [c.r, c.g, c.b, c.a];
+        const bg = events.invoke('bgClr') as Color;
         return {
-            bgColor: packC(events.invoke('bgClr')),
-            selectedColor: packC(events.invoke('selectedClr')),
-            unselectedColor: packC(events.invoke('unselectedClr')),
-            lockedColor: packC(events.invoke('lockedClr')),
-            shBands: events.invoke('view.bands'),
-            centersSize: events.invoke('camera.splatSize'),
-            outlineSelection: events.invoke('view.outlineSelection'),
-            showGrid: events.invoke('grid.visible'),
-            gridPlane: events.invoke('grid.plane'),
-            showBound: events.invoke('camera.bound'),
-            showBoundDimensions: events.invoke('camera.boundDimensions'),
-            showCameraPoses: events.invoke('camera.showPoses'),
-            cameraPoseSize: events.invoke('camera.poseSize'),
-            showCameraInfo: events.invoke('camera.showInfo'),
-            flySpeed: events.invoke('camera.flySpeed'),
-            fovDolly: events.invoke('camera.fovDolly')
+            bgColor: pack(bg),
+            selectedColor: pack(events.invoke('selectedClr')),
+            unselectedColor: pack(events.invoke('unselectedClr')),
+            lockedColor: pack(events.invoke('lockedClr')),
+            unselectedAlphaOpacity: true,
+            toneMapping: events.invoke('camera.tonemapping'),
+            antiAlias: events.invoke('view.antiAlias'),
+            lens: events.invoke('camera.lens')
         };
     });
 
-    events.function('docDeserialize.view', (docView: any) => {
+    events.function('docDeserialize.view', (docView: ViewSettings) => {
         events.fire('setBgClr', new Color(docView.bgColor));
-        events.fire('setSelectedClr', new Color(docView.selectedColor));
-        events.fire('setUnselectedClr', new Color(docView.unselectedColor));
-        events.fire('setLockedClr', new Color(docView.lockedColor));
-        events.fire('view.setBands', docView.shBands);
-        events.fire('camera.setSplatSize', docView.centersSize);
-        events.fire('view.setOutlineSelection', docView.outlineSelection);
-        events.fire('grid.setVisible', docView.showGrid);
-        events.fire('grid.setPlane', docView.gridPlane ?? 'xz');
-        events.fire('camera.setBound', docView.showBound);
-        events.fire('camera.setBoundDimensions', docView.showBoundDimensions ?? false);
-        events.fire('camera.setShowPoses', docView.showCameraPoses ?? false);
-        events.fire('camera.setPoseSize', docView.cameraPoseSize ?? 1);
-        events.fire('camera.setShowInfo', docView.showCameraInfo ?? false);
-        events.fire('camera.setFlySpeed', docView.flySpeed);
-        events.fire('camera.setFovDolly', docView.fovDolly ?? false);
+        if (docView.selectedColor) events.fire('setSelectedClr', new Color(docView.selectedColor));
+        if (docView.unselectedColor) {
+            const unselectedClr = new Color(docView.unselectedColor);
+            if (!docView.unselectedAlphaOpacity) {
+                unselectedClr.a = 1;
+            }
+            events.fire('setUnselectedClr', unselectedClr);
+        }
+        if (docView.lockedColor) events.fire('setLockedClr', new Color(docView.lockedColor));
+        // older documents keep it on the camera, restored just before
+        events.fire('camera.setTonemapping', docView.toneMapping ?? events.invoke('camera.tonemapping'));
+        // documents from before the setting were authored with 'auto'
+        events.fire('view.setAntiAlias', docView.antiAlias ?? 'auto');
+        events.fire('camera.setLens', { ...defaultLens(), ...docView.lens });
+        // the loaded values are the saved ones: loading leaves the document clean
+        savedView = viewSnapshot();
     });
+
+    // a new scene starts the document's view settings from the defaults
+    events.on('scene.clear', () => {
+        const color = (c: { r: number; g: number; b: number; a: number }) => new Color(c.r, c.g, c.b, c.a);
+        const { config } = scene;
+        events.fire('setBgClr', color(config.bgClr));
+        events.fire('setSelectedClr', color(config.selectedClr));
+        events.fire('setUnselectedClr', color(config.unselectedClr));
+        events.fire('setLockedClr', color(config.lockedClr));
+        events.fire('camera.setFov', config.camera.fov);
+        events.fire('camera.setTonemapping', config.camera.toneMapping);
+        setAntiAlias('on');
+        events.fire('camera.setLens', defaultLens());
+        savedView = viewSnapshot();
+    });
+
+    savedView = viewSnapshot();
 };
 
 export { registerEditorEvents };

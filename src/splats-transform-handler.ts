@@ -1,12 +1,13 @@
-import { Mat4, Vec3 } from 'playcanvas';
+import type { Vec3 } from 'playcanvas';
+import { Mat4 } from 'playcanvas';
 
 import { PlacePivotOp, SplatsTransformOp, MultiOp } from './edit-ops';
-import { Events } from './events';
-import { Pivot } from './pivot';
-import { Splat } from './splat';
+import type { Events } from './events';
+import type { Pivot } from './pivot';
+import type { Splat } from './splat';
 import { State } from './splat-state';
 import { Transform } from './transform';
-import { TransformHandler } from './transform-handler';
+import type { TransformHandler } from './transform-handler';
 
 const mat = new Mat4();
 const mat2 = new Mat4();
@@ -25,7 +26,7 @@ class SplatsTransformHandler implements TransformHandler {
     constructor(events: Events) {
         this.events = events;
 
-        events.on('pivot.started', (pivot: Pivot) => {
+        events.on('pivot.started', () => {
             if (this.splat) {
                 this.start();
             }
@@ -37,7 +38,7 @@ class SplatsTransformHandler implements TransformHandler {
             }
         });
 
-        events.on('pivot.ended', (pivot: Pivot) => {
+        events.on('pivot.ended', () => {
             if (this.splat) {
                 this.end();
             }
@@ -55,7 +56,7 @@ class SplatsTransformHandler implements TransformHandler {
             }
         });
 
-        events.on('camera.focalPointPicked', (details: { splat: Splat, position: Vec3 }) => {
+        events.on('camera.focalPointPicked', (details: { splat: Splat; position: Vec3 }) => {
             if (this.splat && ['move', 'rotate', 'scale'].includes(this.events.invoke('tool.active'))) {
                 const pivot = events.invoke('pivot') as Pivot;
                 const oldt = pivot.transform.clone();
@@ -137,8 +138,8 @@ class SplatsTransformHandler implements TransformHandler {
     update(transform: Transform) {
         // calculate updated new pivot -> world transform
         mat.setTRS(transform.position, transform.rotation, transform.scale);
-        mat.mul2(mat, this.localToPivot);       // local -> world
-        mat.mul2(this.worldToLocal, mat);       // world -> local
+        mat.mul2(mat, this.localToPivot); // local -> world
+        mat.mul2(this.worldToLocal, mat); // world -> local
 
         this.transform.copy(mat);
 
@@ -181,7 +182,7 @@ class SplatsTransformHandler implements TransformHandler {
         this.events.fire('edit.add', new MultiOp([top, pop]), true);
 
         // enqueue the GPU readback onto the same shared queue so any subsequent
-        // undo/redo waits for it to finish before mutating the sorter's centers buffer.
+        // undo/redo waits for it to finish before mutating the positions the projector sorts from.
         // TODO: consider moving this to update() function above so splats are sorted correctly
         // for render during drag (which is slower).
         await this.events.invoke('queue', () => splat.updatePositions());

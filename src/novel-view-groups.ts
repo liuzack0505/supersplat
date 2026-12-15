@@ -1,5 +1,6 @@
-import { Events } from './events';
-import { generateNovelViews, NovelViewPanelState, NovelViewPose, parseNovelViewPanelState } from './novel-view';
+import type { Events } from './events';
+import type { NovelViewPanelState, NovelViewPose } from './novel-view';
+import { generateNovelViews, parseNovelViewPanelState } from './novel-view';
 
 // a named set of novel-view cameras listed in the scene manager
 type NovelViewGroup = {
@@ -48,7 +49,7 @@ const registerNovelViewGroupEvents = (events: Events) => {
 
     // poses are regenerated from the settings on load, so aren't stored
     const serialize = () => {
-        return groups.map(group => ({
+        return groups.map((group) => ({
             name: group.name,
             visible: group.visible,
             settings: group.settings
@@ -80,7 +81,7 @@ const registerNovelViewGroupEvents = (events: Events) => {
             return;
         }
 
-        data.forEach((item: any, index: number) => {
+        data.forEach((item: Record<string, unknown>, index: number) => {
             const settings = parseNovelViewPanelState(item?.settings);
             if (!settings) {
                 console.warn(`skipping invalid novel view group ${index}`);

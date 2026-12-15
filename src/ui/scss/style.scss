@@ -1,20 +1,23 @@
 @use 'pcui-theme-grey.scss';
 @use 'colors.scss' as *;
+@use 'layout.scss' as *;
 @use 'tooltips.scss';
 @use 'panel.scss';
 @use 'menu-panel.scss';
 @use 'menu.scss';
 @use 'scene-panel.scss';
 @use 'settings-panel.scss';
+@use 'panel-section.scss';
 @use 'color-panel.scss';
 @use 'splat-list.scss';
 @use 'transform.scss';
+@use 'toolbar.scss';
 @use 'bottom-toolbar.scss';
+@use 'mode-toolbar.scss';
 @use 'right-toolbar.scss';
 @use 'select-toolbar.scss';
 @use 'data-panel.scss';
 @use 'popup.scss';
-@use 'mode-toggle.scss';
 @use 'settings-dialog.scss';
 @use 'spinner.scss';
 @use 'progress.scss';
@@ -25,6 +28,8 @@
 @use 'status-bar.scss';
 @use 'tool.scss';
 @use 'novel-view.scss';
+@use 'drop-overlay.scss';
+@use 'render-window.scss';
 
 * {
     font-size: 12px;
@@ -106,6 +111,15 @@ body {
     bottom: 20px;
     color: $text-primary;
     text-shadow: 1px 1px 4px black;
+    cursor: pointer;
+
+    &:hover {
+        text-decoration: underline;
+    }
+
+    span {
+        color: $clr-hilight;
+    }
 }
 
 #startup-error {
@@ -172,6 +186,64 @@ body {
     }
 }
 
+#overdraw-legend {
+    position: absolute;
+    left: 12px;
+    bottom: 66px;
+    pointer-events: none;
+
+    canvas {
+        display: block;
+    }
+}
+
+// both diagnostics up: the legend stacks above the frame timings
+#perf-overlay:not(.pcui-hidden) ~ #overdraw-legend {
+    bottom: 176px;
+}
+
+#thirds-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+
+    .thirds-line {
+        position: absolute;
+        background: rgba(255, 255, 255, 0.35);
+        box-shadow: 0 0 1px rgba(0, 0, 0, 0.35);
+    }
+
+    .thirds-v1,
+    .thirds-v2 {
+        top: 0;
+        bottom: 0;
+        width: 1px;
+    }
+
+    .thirds-h1,
+    .thirds-h2 {
+        left: 0;
+        right: 0;
+        height: 1px;
+    }
+
+    .thirds-v1 {
+        left: 33.333%;
+    }
+
+    .thirds-v2 {
+        left: 66.667%;
+    }
+
+    .thirds-h1 {
+        top: 33.333%;
+    }
+
+    .thirds-h2 {
+        top: 66.667%;
+    }
+}
+
 #camera-info-overlay {
     position: absolute;
     left: 12px;
@@ -230,8 +302,8 @@ body {
 
 #view-cube-container {
     position: absolute;
-    width: 140px;
-    height: 140px;
+    width: $view-cube-size;
+    height: $view-cube-size;
     right: 0px;
     top: 0px;
     pointer-events: none;
@@ -250,6 +322,13 @@ body {
     padding: 0;
     margin: 0;
     flex-grow: 1;
+}
+
+#annotation-container {
+    position: absolute;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
 }
 
 #tools-container {

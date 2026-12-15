@@ -1,19 +1,21 @@
 import { Button, Container, Element, Label, VectorInput } from '@playcanvas/pcui';
 import { Vec3 } from 'playcanvas';
 
-import { ShapeGizmoMode, ShapeTransformGizmo } from './shape-transform-gizmo';
 import { BoxShape } from '../box-shape';
 import { ShapeTransformOp } from '../edit-ops';
-import { Events } from '../events';
-import { Scene } from '../scene';
-import { ShortcutManager } from '../shortcut-manager';
-import { Splat } from '../splat';
+import type { Events } from '../events';
+import type { Scene } from '../scene';
+import type { ShortcutManager } from '../shortcut-manager';
+import type { Splat } from '../splat';
 import { i18n } from '../ui/localization';
 import addSvg from '../ui/svg/select-add.svg';
 import intersectSvg from '../ui/svg/select-intersect.svg';
 import removeSvg from '../ui/svg/select-remove.svg';
 import setSvg from '../ui/svg/select-set.svg';
-import { Tooltips } from '../ui/tooltips';
+import type { Tooltips } from '../ui/tooltips';
+
+import { ShapeTransformGizmo } from './shape-transform-gizmo';
+import type { ShapeGizmoMode } from './shape-transform-gizmo';
 
 const createSvg = (svgString: string) => {
     const decodedStr = decodeURIComponent(svgString.substring('data:image/svg+xml,'.length));
@@ -24,6 +26,7 @@ class BoxSelection {
     activate: () => void;
     deactivate: () => void;
     setTransformMode: (mode: Exclude<ShapeGizmoMode, 'none'>) => boolean;
+    getFocus: () => { position: Vec3; radius: number } | null;
 
     active = false;
 
@@ -97,9 +100,12 @@ class BoxSelection {
             hidden: true
         });
 
-        selectToolbar.append(translateButton);
-        selectToolbar.append(rotateButton);
-        selectToolbar.append(scaleButton);
+        // the gizmo modes share a well, as the bottom toolbar's tools do
+        const modes = new Container({ class: 'toolbar-well' });
+        modes.append(translateButton);
+        modes.append(rotateButton);
+        modes.append(scaleButton);
+        selectToolbar.append(modes);
         selectToolbar.append(new Element({ class: 'select-toolbar-separator' }));
         selectToolbar.append(setButton);
         selectToolbar.append(addButton);
@@ -263,7 +269,7 @@ class BoxSelection {
             }
         });
 
-        events.on('camera.focalPointPicked', (details: { splat: Splat, position: Vec3 }) => {
+        events.on('camera.focalPointPicked', (details: { splat: Splat; position: Vec3 }) => {
             if (this.active) {
                 recordOp(() => {
                     box.pivot.setPosition(details.position);
@@ -296,6 +302,13 @@ class BoxSelection {
         tooltips.register(addButton, () => i18n.t('select-toolbar.add'), 'top');
         tooltips.register(removeButton, () => i18n.t('select-toolbar.remove'), 'top');
         tooltips.register(intersectButton, () => i18n.t('select-toolbar.intersect'), 'top');
+
+        // frame the volume instead of the selection ('f' shortcut), sized like
+        // the selection bound: half its world aabb diagonal
+        this.getFocus = () => {
+            const bound = box.worldBound;
+            return { position: bound.center.clone(), radius: bound.halfExtents.length() };
+        };
 
         this.activate = () => {
             this.active = true;

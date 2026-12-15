@@ -6,15 +6,15 @@
 export {
     BlobReadSource,
     MappedReadFileSystem,
+    hasLoadProgress,
+    sourcesOf,
+    type LoadProgressFileSystem,
     defaultLodIndex,
     loadSplatSource,
     PermutedChunkSource,
-    validateSplatSource
+    validateSplatSource,
+    GsafReader
 } from './read';
 
 // Write operations
-export {
-    BrowserFileSystem,
-    GZipWriter,
-    ProgressWriter
-} from './write';
+export { BrowserFileSystem, GZipWriter, pickWriteTarget, ProgressWriter, WriteTarget } from './write';
